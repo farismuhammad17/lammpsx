@@ -1,0 +1,49 @@
+name: I know a faster reader
+description: A LAMMPS dump reader that beats lammpsx on the benchmark
+labels: [benchmark]
+body:
+  - type: markdown
+    attributes:
+      value: "lammpsx aims to be the fastest reader of LAMMPS text dumps without ever giving a different number. If something beats it, we want to know, and to add it to the benchmark."
+  - type: input
+    id: reader
+    attributes:
+      label: Reader
+      description: Name, version and link.
+      placeholder: "fastreader 2.1, https://github.com/..."
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: How it reads
+      description: The code that reads every position of every frame into one (frames, atoms, 3) array, sorted by atom id, like the readers in benchmark/benchmark.py.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: Your numbers
+      description: The output of benchmark.py --no-save with the reader added, or your own timings of both on the same file.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: machine
+    attributes:
+      label: Machine
+      placeholder: "8-core aarch64, Linux, Python 3.14"
+    validations:
+      required: true
+  - type: dropdown
+    id: agree
+    attributes:
+      label: Do its positions match lammpsx's exactly?
+      description: benchmark.py prints the largest difference against lammpsx.
+      options:
+        - "Yes, 0.0 difference"
+        - "No, it differs"
+        - Not checked
+    validations:
+      required: true

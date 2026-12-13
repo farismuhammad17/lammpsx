@@ -6,6 +6,7 @@ authors:
     given-names: "Faris"
     orcid: "https://orcid.org/0009-0003-4781-6541"
 title: "lammpsx"
+doi: "10.5281/zenodo.25157403"
 abstract: "A fast reader for LAMMPS text dump files, with an MDAnalysis-style Python API."
 keywords:
   - LAMMPS

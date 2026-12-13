@@ -1,0 +1,74 @@
+name: Bug report
+description: lammpsx crashed, raised an error, or read a value that differs from the file
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "A crash or hang caused by a malformed file is a security issue: please [report it privately](https://github.com/farismuhammad17/lammpsx/security/advisories/new) instead."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you ran, what you expected, and what you got instead. Paste the full traceback if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: code
+    attributes:
+      label: Code
+      description: The smallest script that shows it.
+      render: python
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: lammpsx version
+      description: python -c "import lammpsx; print(lammpsx.__version__)"
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python version
+      placeholder: "3.12.4"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and CPU
+      placeholder: "Ubuntu 24.04, x86-64"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installed with
+      options:
+        - pip
+        - conda
+        - from source (make)
+    validations:
+      required: true
+  - type: textarea
+    id: dump-command
+    attributes:
+      label: LAMMPS dump command
+      description: The dump and dump_modify lines from your input script.
+      placeholder: "dump 1 all custom 100 run.lammpstrj id type x y z"
+      render: text
+  - type: textarea
+    id: head
+    attributes:
+      label: First ~20 lines of the file
+      description: head -n 20 run.lammpstrj
+      render: text
+  - type: dropdown
+    id: scalar
+    attributes:
+      label: Does it also happen with LAMMPSX_SIMD=0?
+      options:
+        - Not tried
+        - "Yes"
+        - "No"

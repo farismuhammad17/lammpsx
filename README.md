@@ -1,5 +1,10 @@
 # lammpsx
 
+[![PyPI](https://img.shields.io/pypi/v/lammpsx)](https://pypi.org/project/lammpsx/)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25157403.svg)](https://doi.org/10.5281/zenodo.25157403)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/farismuhammad17/lammpsx/blob/main/LICENSE)
+[![wheels](https://github.com/farismuhammad17/lammpsx/actions/workflows/wheels.yml/badge.svg)](https://github.com/farismuhammad17/lammpsx/actions/workflows/wheels.yml)
+
 lammpsx is the fastest of every LAMMPS dump reader we've benchmarked, including MDAnalysis, OVITO, ASE, and mdapy, with bit-identical output.
 
 ```python
@@ -192,9 +197,9 @@ The C core (`src/`) is compiled into a plain shared library, `lammpsx/_lammpsx.s
 - **Portable by default**: no `-march=native`, so a library runs on any CPU of its kind. SIMD still works, as the baselines (SSE2, NEON) have it.
 - **Compilers**: GCC or Clang. On Windows, Clang (the C uses GCC/Clang vector extensions, which MSVC lacks); `setup.py` uses `clang` there unless `CC` says otherwise.
 - **pip** runs `setup.py`, which compiles the core with those flags into the package; `CC`, `CFLAGS`, `LDFLAGS`, `ARCHFLAGS` and `LAMMPSX_NATIVE=1` are honoured.
-- **conda**: `conda build conda/` builds the recipe in `conda/meta.yaml`, the same recipe a conda-forge feedstock uses.
+- **conda**: `conda/recipe.yaml` is the conda-forge recipe, built from the PyPI sdist; `rattler-build build --recipe conda/` builds it locally.
 - **CI** (`.github/workflows/`): `wheels.yml` builds a wheel for Linux (x86-64 and arm64, glibc and musl), Windows and macOS, installs each into a clean environment and runs the whole test suite with both row scanners. It calls `fuzz.yml`, which fuzzes the C core on x86-64 and arm64 with GCC and with Clang, since the SIMD code is different machine code on each.
-- **Releasing**: push to `main` a commit whose message starts with `v`. Once everything above passed, CI makes a draft GitHub release of `__version__` with every wheel and the sdist attached. Publishing the draft (Latest or not, your choice there) creates the tag and uploads exactly those files to PyPI. The steps are at the top of `wheels.yml`.
+- **Releasing**: push to `main` a commit whose message starts with `v`. Once everything above passed, CI makes a draft GitHub release of `__version__` with every wheel and the sdist attached. Publishing the draft (Latest or not, your choice there) creates the tag and uploads exactly those files to PyPI.
 
 For working on lammpsx:
 

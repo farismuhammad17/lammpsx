@@ -1,0 +1,23 @@
+name: Feature request
+description: Something lammpsx should read or do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you're trying to do
+      description: The analysis or file you're working with, and what's missing.
+    validations:
+      required: true
+  - type: textarea
+    id: api
+    attributes:
+      label: What it could look like
+      description: The call you'd like to write. If MDAnalysis has it, how it looks there.
+      render: python
+  - type: textarea
+    id: example
+    attributes:
+      label: Example file
+      description: If it's about a file format or column, the first ~20 lines of a file that has it.
+      render: text
