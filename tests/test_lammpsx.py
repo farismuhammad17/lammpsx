@@ -1,0 +1,1112 @@
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+
+import numpy as np
+
+# The source tree's lammpsx if built there (make), else the installed one
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+if any(os.path.exists(os.path.join(ROOT, "lammpsx", name))
+       for name in ("_lammpsx.so", "_lammpsx.dylib", "_lammpsx.dll")):
+    sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import lammpsx
+from make_dump import write_dump
+
+TMP_DIR = tempfile.mkdtemp()
+passed = 0
+
+def check(name: str, **kw) -> None:
+    "Writes a dump and checks every frame read back"
+    global passed
+    path = os.path.join(TMP_DIR, name + ".lammpstrj")
+    truth = write_dump(path, **kw)
+
+    with lammpsx.Universe(path, absolute_coordinates=True, additional_columns=True).trajectory as reader:
+        assert len(reader) == len(truth), (name, len(reader), len(truth))
+        if kw.get("truncate_last"):
+            assert reader.truncated_frames == 1, name
+
+        for ts, expected in zip(reader, truth):
+            columns = expected['columns']
+            table = expected['table']
+            if "id" in columns:
+                table = table[np.argsort(table[:, columns.index("id")])]
+
+            assert ts.data['step'] == expected['timestep'], name
+            assert ts.n_atoms == expected['n_atoms'], name
+            assert reader.columns(ts.frame) == columns, (name, reader.columns(ts.frame))
+
+            for attr, group in (("positions", ["x", "y", "z"]), ("velocities", ["vx", "vy", "vz"]),
+                                ("forces", ["fx", "fy", "fz"])):
+                if set(group) <= set(columns):
+                    expected_values = table[:, [columns.index(c) for c in group]]
+                    assert np.array_equal(getattr(ts, attr), expected_values), (name, attr)
+                else:
+                    assert getattr(ts, attr) is None, (name, attr)
+
+            for column in columns:
+                if column not in ("id", "type", "x", "y", "z", "vx", "vy", "vz", "fx", "fy", "fz"):
+                    assert np.array_equal(ts.data[column], table[:, columns.index(column)]), name
+
+            if kw.get("triclinic"):
+                assert ts.dimensions[0] == 52.25, (name, ts.dimensions)
+                assert np.isclose(ts.dimensions[1], np.sqrt(53.875 ** 2 + 0.25 ** 2)), name
+            else:
+                assert np.array_equal(ts.dimensions, [50, 50, 50, 90, 90, 90]), name
+
+    passed += 1
+
+# Single quirks
+check("basic")
+check("sorted_input", shuffle=False)
+check("triclinic", triclinic=True)
+check("id_gaps", id_gaps=True)
+check("varying", varying_atoms=True, n_frames=6)
+check("extra_items", extra_items=True)
+check("crlf", crlf=True)
+check("truncated", truncate_last=True, n_frames=4)
+check("no_final_newline", no_final_newline=True)
+check("many_columns", columns=("id", "type", "x", "y", "z", "vx", "vy", "vz", "fx", "fy", "fz", "c_pe"))
+check("no_id", columns=("type", "x", "y", "z"), shuffle=False)
+check("one_atom", n_atoms=1)
+
+# Random mixes of quirks
+for seed in range(40):
+    rng = np.random.default_rng(1000 + seed)
+    check(
+        f"fuzz{seed}",
+        seed=seed,
+        n_frames=int(rng.integers(1, 6)),
+        n_atoms=int(rng.integers(6, 300)),
+        triclinic=bool(rng.integers(2)),
+        id_gaps=bool(rng.integers(2)),
+        varying_atoms=bool(rng.integers(2)),
+        extra_items=bool(rng.integers(2)),
+        crlf=bool(rng.integers(2)),
+        no_final_newline=bool(rng.integers(2)),
+    )
+
+# More columns named than the rows have, in the second frame
+path = os.path.join(TMP_DIR, "bad.lammpstrj")
+write_dump(path)
+with open(path) as f:
+    text = f.read()
+
+header = "ITEM: ATOMS id type x y z"
+second = text.index(header, text.index(header) + 1)
+with open(path, "w") as f:
+    f.write(text[:second] + header + " extra" + text[second + len(header):])
+
+u = lammpsx.Universe(path)
+try:
+    u.trajectory[1]
+    raise AssertionError("row with missing column should fail")
+except lammpsx.LammpsxError:
+    pass
+u.trajectory[2]
+u.trajectory.close()  # Windows can't overwrite a mapped file
+
+# Not a dump at all
+with open(path, "w") as f:
+    f.write("not a dump file\n")
+try:
+    lammpsx.Universe(path)
+    raise AssertionError("garbage should fail")
+except lammpsx.LammpsxError:
+    pass
+
+# A dropped Universe unmaps its file without waiting for the garbage collector
+import gc
+import weakref
+
+path = os.path.join(TMP_DIR, "dropped.lammpstrj")
+write_dump(path, n_frames=2, n_atoms=20)
+gc.disable()
+try:
+    u = lammpsx.Universe(path)
+    u.atoms.positions
+    reader = weakref.ref(u.trajectory)
+    del u
+    assert reader() is None, "a dropped Universe should close its file without gc"
+finally:
+    gc.enable()
+
+# Moving around the trajectory, atoms and timeseries
+path = os.path.join(TMP_DIR, "all.lammpstrj")
+truth = write_dump(path, n_frames=5, n_atoms=50)
+u = lammpsx.Universe(path)
+
+assert u.atoms.n_atoms == 50 and len(u.atoms[:10]) == 10
+assert np.array_equal(u.atoms.ids, np.arange(1, 51))
+assert u.atoms.types.dtype.kind == "U"
+
+positions = u.trajectory.timeseries()
+assert positions.shape == (5, 50, 3)
+assert u.trajectory.timeseries(order="afc").shape == (50, 5, 3)
+
+ts = u.trajectory[3]
+assert ts.frame == 3 and u.trajectory.frame == 3
+assert np.array_equal(u.atoms.positions, positions[3])
+assert np.array_equal(u.atoms[5:8].positions, positions[3, 5:8])
+
+assert u.trajectory.next().frame == 4
+try:
+    u.trajectory.next()
+    raise AssertionError("next past the end should stop")
+except StopIteration:
+    pass
+
+assert u.trajectory[-1].frame == 4
+assert [ts.frame for ts in u.trajectory[::2]] == [0, 2, 4]
+assert [ts.frame for ts in u.trajectory[[1, 3]]] == [1, 3]
+assert u.trajectory.frame == 0  # iteration rewinds
+
+try:
+    u.trajectory.read_columns(0, ["nope"])
+    raise AssertionError
+except KeyError:
+    pass
+
+# Bad rows say where they are
+path = os.path.join(TMP_DIR, "bad_line.lammpstrj")
+write_dump(path, crlf=False)
+with open(path) as f:
+    text = f.read()
+
+second = text.index(header, text.index(header) + 1)
+with open(path, "w") as f:
+    f.write(text[:second] + header + " extra" + text[second + len(header):])
+
+first_row_line = text[:second].count("\n") + 2
+try:
+    lammpsx.Universe(path).trajectory[1]
+    raise AssertionError("bad row should fail")
+except lammpsx.LammpsxError as e:
+    assert f"line {first_row_line})" in str(e), str(e)
+
+# timeseries: threads change nothing, out is filled in place, memmaps spill to .npy
+path = os.path.join(TMP_DIR, "series.lammpstrj")
+write_dump(path, n_frames=12, n_atoms=400, triclinic=True)
+u = lammpsx.Universe(path)
+
+single = u.trajectory.timeseries(threads=1)
+many = u.trajectory.timeseries(threads=8)
+assert np.array_equal(single, many)
+for ts in u.trajectory:
+    assert np.array_equal(ts.positions, single[ts.frame])
+
+out = np.empty((12, 400, 3))
+assert u.trajectory.timeseries(out=out) is out and np.array_equal(out, single)
+
+out = np.empty((400, 12, 3))
+u.trajectory.timeseries(order="afc", out=out)
+assert np.array_equal(out, single.transpose(1, 0, 2))
+
+npy = os.path.join(TMP_DIR, "series.npy")
+spill = np.lib.format.open_memmap(npy, mode="w+", dtype=np.float64, shape=(6, 400, 3))
+u.trajectory.timeseries(step=2, out=spill)
+spill.flush()
+del spill
+assert np.array_equal(np.load(npy, mmap_mode="r"), single[::2])
+
+try:
+    u.trajectory.timeseries(out=np.empty((3, 3)))
+    raise AssertionError("wrong out shape should fail")
+except ValueError:
+    pass
+
+def expected_positions(table: np.ndarray, columns: list[str], box: list, unwrap: bool) -> np.ndarray:
+    "Positions the way LAMMPS computes them, written out on their own as a check"
+    (xlo_b, xhi_b, xy), (ylo_b, yhi_b, xz), (zlo, zhi, yz) = box
+    xlo = xlo_b - min(0.0, xy, xz, xy + xz)
+    xhi = xhi_b - max(0.0, xy, xz, xy + xz)
+    ylo = ylo_b - min(0.0, yz)
+    yhi = yhi_b - max(0.0, yz)
+    lx, ly, lz = xhi - xlo, yhi - ylo, zhi - zlo
+
+    col = {name: table[:, columns.index(name)] for name in columns}
+    if "xs" in col:
+        x = lx * col["xs"] + xy * col["ys"] + xz * col["zs"] + xlo
+        y = ly * col["ys"] + yz * col["zs"] + ylo
+        z = lz * col["zs"] + zlo
+    else:
+        x, y, z = col["x"], col["y"], col["z"]
+
+    if unwrap:
+        x = x + lx * col["ix"] + xy * col["iy"] + xz * col["iz"]
+        y = y + ly * col["iy"] + yz * col["iz"]
+        z = z + lz * col["iz"]
+
+    return np.column_stack([x, y, z])
+
+TRICLINIC_BOX = [(-1.5, 51.5, 0.25), (-2.0, 52.0, -0.5), (0.0, 50.0, 0.125)]
+ORTHOGONAL_BOX = [(0.0, 50.0, 0.0), (0.0, 50.0, 0.0), (-25.0, 25.0, 0.0)]
+
+# Scaled coordinates and image flags
+for name, columns, unwrap in [
+    ("scaled", ("id", "xs", "ys", "zs"), False),
+    ("images", ("id", "x", "y", "z", "ix", "iy", "iz"), True),
+    ("scaled_images", ("id", "xs", "ys", "zs", "ix", "iy", "iz"), True),
+]:
+    for triclinic in (False, True):
+        path = os.path.join(TMP_DIR, f"{name}_{triclinic}.lammpstrj")
+        truth = write_dump(path, n_frames=2, n_atoms=60, columns=columns, triclinic=triclinic)
+        box = TRICLINIC_BOX if triclinic else ORTHOGONAL_BOX
+
+        u = lammpsx.Universe(path, absolute_coordinates=True, unwrap_images=unwrap)
+        series = u.trajectory.timeseries()
+        for ts, expected in zip(u.trajectory, truth):
+            table = expected['table'][np.argsort(expected['table'][:, 0])]
+            want = expected_positions(table, list(columns), box, unwrap)
+            assert np.array_equal(ts.positions, want), (name, triclinic)
+            assert np.array_equal(series[ts.frame], ts.positions), (name, triclinic)
+
+# Positions converted in C are the same bytes real_positions gives, -0.0 included, on
+# every id layout, selections and broken rows
+from lammpsx.universe import real_positions
+
+rng = np.random.default_rng(5)
+for case in range(40):
+    path = os.path.join(TMP_DIR, f"convert_{case}.lammpstrj")
+    scaled = case % 2 == 0
+    names = ["xs", "ys", "zs"] if scaled else ["x", "y", "z"]
+    if rng.random() < 0.7:
+        names += ["ix", "iy", "iz"]
+    n = int(rng.integers(1, 50))
+    first = int(rng.choice([1, 1, 0, 7]))
+    ids = rng.permutation(np.arange(first, first + n))
+    if rng.random() < 0.2:
+        ids = rng.choice(np.arange(1, 4 * n + 2), size=n, replace=False)
+
+    with open(path, "w") as f:
+        for step in range(2):
+            lo = rng.choice([0.0, -0.0, 1.0], 3) * rng.normal(0, 20, 3)
+            hi = lo + rng.uniform(1, 60, 3)
+            tilt = rng.choice([0.0, -0.0, 1.0], 3) * rng.normal(0, 5, 3)
+            f.write(f"ITEM: TIMESTEP\n{step}\nITEM: NUMBER OF ATOMS\n{n}\n")
+            f.write("ITEM: BOX BOUNDS xy xz yz pp pp pp\n")
+            for k in range(3):
+                f.write(f"{float(lo[k])!r} {float(hi[k])!r} {float(tilt[k])!r}\n")
+            f.write("ITEM: ATOMS id " + " ".join(names) + "\n")
+            for i in ids:
+                values = [str(i)]
+                for name in names:
+                    if name.startswith("i"):
+                        values.append(str(rng.integers(-3, 4)))
+                    else:
+                        values.append(repr(float(rng.choice([0.0, -0.0, rng.uniform(-1.5, 1.5),
+                                                              rng.normal(0, 30)]))))
+                f.write(" ".join(values) + "\n")
+    if rng.random() < 0.15:
+        lines = open(path).read().split("\n")
+        lines[-2 - int(rng.integers(0, n))] += " junk"
+        open(path, "w").write("\n".join(lines))
+
+    for absolute in (False, True):
+        reader = lammpsx.Universe(path, cache_index=False, absolute_coordinates=absolute).trajectory
+        for i in range(len(reader)):
+            box = reader._frame_info(i)[2]
+            coords = "scaled" if scaled else "unscaled"
+            picked = np.sort(ids)[::3]
+            for subset in (None, picked):
+                try:
+                    table = reader.read_columns(i, names, ids=subset)
+                    want = real_positions(table[:, 0:3], table[:, 3:6] if len(names) == 6 else None,
+                                          coords, box, shift=not absolute)
+                except lammpsx.LammpsxError as e:
+                    want = str(e)
+                try:
+                    got = reader._read_real(i, names, scaled, ids=subset)
+                except lammpsx.LammpsxError as e:
+                    got = str(e)
+                if isinstance(want, str) or isinstance(got, str):
+                    assert want == got, (path, i, want, got)
+                elif want.tobytes() != got.tobytes():
+                    bad = np.argwhere(want.view(np.int64) != got.view(np.int64))[0]
+                    w, g = want[tuple(bad)], got[tuple(bad)]
+                    raise AssertionError(
+                        f"{path} frame {i}, every atom: {subset is None}, columns {names}, "
+                        f"absolute {absolute}: row {bad[0]} axis {bad[1]} wants {w!r} "
+                        f"({float(w).hex()}), got {g!r} ({float(g).hex()}); box {box.tolist()}; "
+                        f"row read {table[bad[0]].tolist()}")
+
+# Images ignored unless asked for; unscaled positions stay as parsed
+path = os.path.join(TMP_DIR, "images_off.lammpstrj")
+truth = write_dump(path, n_frames=1, n_atoms=30, columns=("id", "x", "y", "z", "ix", "iy", "iz"))
+table = truth[0]['table'][np.argsort(truth[0]['table'][:, 0])]
+assert np.array_equal(lammpsx.Universe(path, absolute_coordinates=True).atoms.positions, table[:, 1:4])
+
+try:
+    lammpsx.Universe(path, lammps_coordinate_convention="nope")
+    raise AssertionError("unknown convention should fail")
+except ValueError:
+    pass
+
+# Every number form against Python's float()
+ODD_NUMBERS = [
+    ".5", "5.", "-.5", "+1.0", "1e-05", "1E+300", "-0.0", "0e99999", "007.50",
+    "4.9406564584124654e-324", "2.2250738585072011e-308", "1.7976931348623157e308",
+    "1e-400", "1e400", "-1e400", "9007199254740993", "9007199254740993e-22",
+    "0.1234567890123456789012345", "123456789012345678901234567890",
+    "1." + "0" * 80 + "1", "inf", "-inf", "Infinity", "nan", "-nan", "NaN",
+]
+
+def write_rows(path: str, header: str, rows: list[str]) -> None:
+    with open(path, "w") as f:
+        f.write(f"ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n{len(rows)}\n")
+        f.write("ITEM: BOX BOUNDS pp pp pp\n0 10\n0 10\n0 10\n")
+        f.write(f"ITEM: ATOMS {header}\n" + "\n".join(rows) + "\n")
+
+path = os.path.join(TMP_DIR, "odd_numbers.lammpstrj")
+write_rows(path, "id x y z", [f"{i + 1} {n} {n} {n}" for i, n in enumerate(ODD_NUMBERS)])
+got = lammpsx.Universe(path, absolute_coordinates=True).atoms.positions[:, 0]
+want = np.array([float(n) for n in ODD_NUMBERS])
+
+finite = ~np.isnan(want)
+assert np.array_equal(np.isnan(got), ~finite)
+assert np.array_equal(got[finite].view(np.int64), want[finite].view(np.int64)), \
+    [(n, g, w) for n, g, w in zip(ODD_NUMBERS, got, want) if g != w]
+
+# Integers beyond what a double holds
+path = os.path.join(TMP_DIR, "int_columns.lammpstrj")
+big = 2 ** 62 + 1
+write_rows(path, "id type x ix", ["2 1 0.5 -3", f"{big} 7 1.5 9223372036854775807", "1 2 2.5 0"])
+reader = lammpsx.Universe(path).trajectory
+
+ints = reader.read_columns(0, ["id", "type", "ix"], dtype=np.int64)
+assert ints.dtype == np.int64
+assert ints.tolist() == [[1, 2, 0], [2, 1, -3], [big, 7, 2 ** 63 - 1]]
+
+for bad in (["x"], ["id", "x"]):
+    try:
+        reader.read_columns(0, bad, dtype=np.int64)
+        raise AssertionError("a non-integer read as int64 should fail")
+    except lammpsx.LammpsxError:
+        pass
+
+assert lammpsx.Universe(path).atoms.ids.tolist() == [1, 2, big]
+
+path = os.path.join(TMP_DIR, "ranges.lammpstrj")
+write_dump(path, n_frames=10, n_atoms=30)
+reader = lammpsx.Universe(path).trajectory
+whole = reader.timeseries()
+
+for start, stop, step in [(2, 8, None), (None, None, 3), (-4, None, None), (1, -1, 2), (5, 2, None),
+                          (8, 1, -2)]:
+    got = reader.timeseries(start=start, stop=stop, step=step)
+    assert np.array_equal(got, whole[start:stop:step]), (start, stop, step)
+
+# Atom selection, MDAnalysis style
+path = os.path.join(TMP_DIR, "select.lammpstrj")
+write_dump(path, n_frames=6, n_atoms=200, triclinic=True,
+           columns=("id", "type", "xs", "ys", "zs", "ix", "iy", "iz", "vx"))
+for unwrap in (False, True):
+    u = lammpsx.Universe(path, absolute_coordinates=True, unwrap_images=unwrap)
+    ids, types = u.atoms.ids, u.atoms.types
+    whole = u.trajectory.timeseries()
+
+    assert u.select_atoms("all").n_atoms == 200
+    first_type = types[0]
+    by_type = u.select_atoms(f"type {first_type}")
+    assert np.array_equal(by_type.indices, np.flatnonzero(types == first_type))
+
+    low, high = ids[10], ids[40]
+    by_id = u.select_atoms(f"id {ids[0]} {low}:{high}")
+    assert np.array_equal(by_id.indices, np.r_[0, 10:41])
+    assert np.array_equal(u.select_atoms(f"id {low}-{high}").indices, np.arange(10, 41))
+    assert np.array_equal(u.select_atoms("index 5:9 100").indices, np.r_[5:10, 100])
+    assert np.array_equal(u.select_atoms("bynum 1:3").indices, [0, 1, 2])
+    assert by_id.select_atoms("index 0:10").n_atoms == 2
+    assert u.select_atoms("id 999999").n_atoms == 0
+
+    groups = [by_type, by_id, u.atoms[::7], u.atoms[[150, 3, 3, 77]], u.atoms[:0], u.atoms]
+    for group in groups:
+        for threads in (1, 4):
+            got = u.trajectory.timeseries(group, threads=threads)
+            assert np.array_equal(got, whole[:, group.indices]), (unwrap, group, threads)
+
+    got = u.trajectory.timeseries(by_id, start=1, step=2, order="afc")
+    assert np.array_equal(got, whole[1::2, by_id.indices].transpose(1, 0, 2))
+
+    for bad in ("", "name CA", "type", "id 1:x"):
+        try:
+            u.select_atoms(bad)
+            raise AssertionError(f"selection {bad!r} should fail")
+        except ValueError:
+            pass
+
+# Plain x y z are the parsed values, also without an id column
+for columns in (("id", "type", "x", "y", "z"), ("type", "x", "y", "z")):
+    path = os.path.join(TMP_DIR, "select_plain.lammpstrj")
+    write_dump(path, n_frames=3, n_atoms=80, shuffle="id" in columns, columns=columns)
+    u = lammpsx.Universe(path, absolute_coordinates=True)
+    group = u.select_atoms("bynum 3:9 40 80")
+    assert np.array_equal(u.trajectory.timeseries(group), u.trajectory.timeseries()[:, group.indices])
+    u.trajectory.close()  # Windows can't overwrite a mapped file
+
+rng = np.random.default_rng(3)
+sparse_ids = np.sort(rng.choice(np.arange(1, 10 ** 6), size=300, replace=False))
+path = os.path.join(TMP_DIR, "select_sparse.lammpstrj")
+with open(path, "w") as f:
+    for step in range(4):
+        rows = [f"{i} {i % 3 + 1} {x:.6g} {y:.6g} {z:.6g}"
+                for i, (x, y, z) in zip(rng.permutation(sparse_ids), rng.random((300, 3)) * 10)]
+        f.write(f"ITEM: TIMESTEP\n{step}\nITEM: NUMBER OF ATOMS\n300\n")
+        f.write("ITEM: BOX BOUNDS pp pp pp\n0 10\n0 10\n0 10\n")
+        f.write("ITEM: ATOMS id type x y z\n" + "\n".join(rows) + "\n")
+
+u = lammpsx.Universe(path, absolute_coordinates=True)
+assert np.array_equal(u.atoms.ids, sparse_ids)
+whole = u.trajectory.timeseries()
+for group in (u.select_atoms("type 2"), u.select_atoms(f"id {sparse_ids[5]}:{sparse_ids[90]}"),
+              u.atoms[::-3]):
+    assert np.array_equal(u.trajectory.timeseries(group), whole[:, group.indices])
+
+for selection in ("type 1 and id 5", "id 1 or 2", "type not 1"):
+    try:
+        lammpsx.Universe(os.path.join(TMP_DIR, "many_columns.lammpstrj")).select_atoms(selection)
+        raise AssertionError(f"{selection!r} should fail")
+    except ValueError:
+        pass
+
+# A group of every atom still works when later frames gain atoms
+path = os.path.join(TMP_DIR, "grows.lammpstrj")
+with open(path, "w") as f:
+    for step, n in enumerate((3, 5)):
+        f.write(f"ITEM: TIMESTEP\n{step}\nITEM: NUMBER OF ATOMS\n{n}\n")
+        f.write("ITEM: BOX BOUNDS pp pp pp\n0 10\n0 10\n0 10\nITEM: ATOMS id x y z\n")
+        f.write("".join(f"{i} {i + step} 0 0\n" for i in range(n, 0, -1)))
+u = lammpsx.Universe(path)
+series = u.trajectory.timeseries(u.atoms)
+assert np.array_equal(series[:, :, 0], [[1, 2, 3], [2, 3, 4]])
+assert np.array_equal(series, u.trajectory.timeseries(u.select_atoms("id 1:3")))
+
+path = os.path.join(TMP_DIR, "select_missing.lammpstrj")
+write_dump(path, n_frames=4, n_atoms=50, varying_atoms=True)
+u = lammpsx.Universe(path, absolute_coordinates=True)
+present = set(u.atoms.ids)
+for i in range(1, len(u.trajectory)):
+    present &= set(u.trajectory.read_columns(i, ["id"], dtype=np.int64)[:, 0])
+
+kept = u.atoms[np.isin(u.atoms.ids, sorted(present))]
+assert kept.n_atoms > 0
+series = u.trajectory.timeseries(kept)
+for i in range(len(u.trajectory)):
+    frame_ids = u.trajectory.read_columns(i, ["id"], dtype=np.int64)[:, 0]
+    frame_xyz = u.trajectory.read_columns(i, ["x", "y", "z"])
+    assert np.array_equal(series[i], frame_xyz[np.searchsorted(frame_ids, kept.ids)])
+
+if len(present) < 50:
+    try:
+        u.trajectory.timeseries(u.atoms)
+        raise AssertionError("a changing atom count should fail without a selection")
+    except lammpsx.LammpsxError:
+        pass
+    try:
+        u.trajectory.timeseries(u.atoms[[i for i, a in enumerate(u.atoms.ids) if a not in present][:1]])
+        raise AssertionError("a missing selected atom should fail")
+    except lammpsx.LammpsxError as e:
+        assert "not in this frame" in str(e), str(e)
+
+# Threads: argument, then LAMMPSX_NUM_THREADS, then the cores
+os.environ["LAMMPSX_NUM_THREADS"] = "3"
+assert lammpsx.universe.default_threads() == 3
+for bad in ("0", "-2", "many"):
+    os.environ["LAMMPSX_NUM_THREADS"] = bad
+    try:
+        lammpsx.universe.default_threads()
+        raise AssertionError(f"LAMMPSX_NUM_THREADS={bad} should fail")
+    except ValueError:
+        pass
+del os.environ["LAMMPSX_NUM_THREADS"]
+assert lammpsx.universe.default_threads() >= 1
+try:
+    reader.timeseries(threads=-1)
+    raise AssertionError("negative threads should fail")
+except ValueError:
+    pass
+
+# Cached index: saved once the dump is old enough, reused, rebuilt when the dump changes
+import time
+
+path = os.path.join(TMP_DIR, "cached.lammpstrj")
+cache = lammpsx.universe.index_path(path)
+write_dump(path, n_frames=5, n_atoms=60, triclinic=True)
+lammpsx.Universe(path)
+assert not os.path.exists(cache), "a dump changed just now must not be cached"
+
+old = time.time() - 3600
+os.utime(path, (old, old))
+expected = lammpsx.Universe(path, cache_index=False).trajectory.timeseries()
+assert not os.path.exists(cache)
+
+def read_all(path: str) -> tuple:
+    reader = lammpsx.Universe(path).trajectory
+    steps = [ts.data['step'] for ts in reader]
+    dims = [ts.dimensions.copy() for ts in reader]
+    return reader.timeseries(), steps, dims, reader.truncated_frames
+
+first = read_all(path)
+assert os.path.exists(cache)
+saved = os.stat(cache).st_mtime_ns
+second = read_all(path)
+assert os.stat(cache).st_mtime_ns == saved, "a matching index should be reused, not rewritten"
+assert np.array_equal(first[0], expected) and np.array_equal(second[0], expected)
+assert first[1] == second[1]
+assert all(np.array_equal(a, b) for a, b in zip(first[2], second[2]))
+
+# Same name, new content, also old
+write_dump(path, n_frames=7, n_atoms=60, truncate_last=True, seed=5)
+os.utime(path, (old + 10, old + 10))
+fresh = lammpsx.Universe(path, cache_index=False).trajectory
+got = read_all(path)
+assert got[0].shape == (len(fresh), 60, 3) and got[3] == fresh.truncated_frames == 1
+assert np.array_equal(got[0], fresh.timeseries())
+
+with open(cache, "r+b") as f:
+    f.truncate(40)
+assert np.array_equal(read_all(path)[0], fresh.timeseries())
+assert os.path.getsize(cache) > 40
+
+# Parsed pages are given back and read back the same (Linux only)
+def file_pages_mb() -> float:
+    "File-backed resident memory, in MB"
+    total = 0
+    for line in open("/proc/self/status"):
+        if line.startswith(("RssFile:", "RssShmem:")):
+            total += int(line.split()[1])
+    return total / 1024
+
+if os.path.exists("/proc/self/status"):
+    path = os.path.join(TMP_DIR, "release.lammpstrj")
+    write_dump(path, n_frames=4, n_atoms=50000, columns=("id", "type", "x", "y", "z", "vx", "vy", "vz"))
+    size_mb = os.path.getsize(path) / 2 ** 20
+
+    before = file_pages_mb()
+    u = lammpsx.Universe(path, cache_index=False)
+    first = u.trajectory.timeseries(threads=4)
+    for ts in u.trajectory:
+        assert np.array_equal(ts.positions, first[ts.frame])
+    held = file_pages_mb() - before
+
+    assert size_mb > 10 and held < size_mb / 4, (size_mb, held)
+    assert np.array_equal(u.trajectory.timeseries(threads=1), first)
+    group = u.select_atoms("index 100:200")
+    assert np.array_equal(u.trajectory.timeseries(group), first[:, 100:201])
+
+# Both scanners give the same values, errors and error lines
+from lammpsx._lib import lib
+
+def read_everything(path: str) -> list:
+    seen = []
+    try:
+        u = lammpsx.Universe(path, cache_index=False)
+    except lammpsx.LammpsxError as e:
+        return [str(e)]
+
+    reader = u.trajectory
+    for i in range(len(reader)):
+        columns = reader.columns(i)
+        for names, dtype in ((columns, np.float64), (columns[:1], np.int64), (columns[::-1], np.float64)):
+            try:
+                seen.append(reader.read_columns(i, names, dtype=dtype).tobytes())
+            except (lammpsx.LammpsxError, KeyError) as e:
+                seen.append(str(e))
+        try:
+            seen.append(reader.read_columns(i, columns, ids=u.atoms.ids[::3]).tobytes())
+        except lammpsx.LammpsxError as e:
+            seen.append(str(e))
+        for name in columns:
+            try:
+                seen.append(list(reader.read_text(i, name)))
+            except lammpsx.LammpsxError as e:
+                seen.append(str(e))
+    return seen
+
+def spaced(rng: np.random.Generator, values: list[str]) -> str:
+    gap = lambda: "".join(rng.choice([" ", " ", " ", "\t"], size=rng.integers(1, 9)))
+    row = gap().join(values)
+    if rng.random() < 0.3:
+        row = gap() + row
+    if rng.random() < 0.3:
+        row = row + gap()
+    return row
+
+assert lib.lx_simd(-1) in (0, 1)
+rng = np.random.default_rng(11)
+paths = []
+for case in range(60):
+    path = os.path.join(TMP_DIR, f"scan_{case}.lammpstrj")
+    paths.append(path)
+    n = int(rng.integers(1, 40))
+    ids = rng.permutation(np.arange(1, n + 1))
+    rows = []
+    for i in ids:
+        values = [str(i), str(rng.integers(1, 4))] + \
+                 [f"{v:.{rng.integers(1, 18)}g}" for v in rng.normal(0, 10.0 ** rng.integers(-3, 4), 3)]
+        rows.append(spaced(rng, values))
+
+    broken = rng.random() < 0.3
+    if broken:
+        k = int(rng.integers(0, n))
+        rows[k] = rng.choice([rows[k] + " 7", " ".join(rows[k].split()[:-1]), rows[k].replace(".", ",", 1),
+                              "", "   ", rows[k] + "\v"])
+
+    end = "\r\n" if rng.random() < 0.3 else "\n"
+    with open(path, "w", newline="") as f:
+        for step in range(int(rng.integers(1, 4))):
+            f.write(f"ITEM: TIMESTEP{end}{step}{end}ITEM: NUMBER OF ATOMS{end}{n}{end}")
+            f.write(f"ITEM: BOX BOUNDS pp pp pp{end}0 10{end}0 10{end}0 10{end}")
+            f.write(f"ITEM: ATOMS id type x y z{end}" + end.join(rows))
+            f.write(end if rng.random() < 0.8 or step == 0 else "")
+paths += [os.path.join(TMP_DIR, name) for name in sorted(os.listdir(TMP_DIR)) if name.endswith(".lammpstrj")]
+
+before = lib.lx_simd(-1)
+try:
+    for path in paths:
+        lib.lx_simd(0)
+        scalar = read_everything(path)
+        lib.lx_simd(1)
+        simd = read_everything(path)
+        assert scalar == simd, path
+finally:
+    lib.lx_simd(before)
+
+for path in paths[:60]:
+    text = open(path, newline="").read().replace("\r\n", "\n")
+    try:
+        reader = lammpsx.Universe(path, cache_index=False).trajectory
+        texts = [reader.read_text(i, name) for i in range(len(reader)) for name in ("id", "x")]
+    except lammpsx.LammpsxError:
+        continue
+    frames = text.split("ITEM: TIMESTEP")[1:]
+    for i, frame in enumerate(frames[:len(reader)]):
+        rows = [line.split() for line in frame.split("\n")[9:] if line.strip()]
+        rows.sort(key=lambda row: int(row[0]))
+        assert list(texts[2 * i]) == [row[0] for row in rows], path
+        assert list(texts[2 * i + 1]) == [row[2] for row in rows], path
+
+# A decimal-comma locale changes nothing; skipped where none is installed
+import locale
+
+path = os.path.join(TMP_DIR, "locale.lammpstrj")
+write_dump(path, n_frames=2, n_atoms=50, triclinic=True)
+expected = lammpsx.Universe(path).trajectory.timeseries()
+
+# musl accepts any locale name but keeps '.'
+comma_locale = None
+for name in ("de_DE.UTF-8", "de_DE.utf8", "fr_FR.UTF-8", "fr_FR.utf8", "ru_RU.UTF-8", "German"):
+    try:
+        locale.setlocale(locale.LC_NUMERIC, name)
+    except locale.Error:
+        continue
+    if locale.localeconv()['decimal_point'] == ",":
+        comma_locale = name
+        break
+    locale.setlocale(locale.LC_NUMERIC, "C")
+
+if comma_locale:
+    try:
+        assert np.array_equal(lammpsx.Universe(path).trajectory.timeseries(), expected)
+    finally:
+        locale.setlocale(locale.LC_NUMERIC, "C")
+    print(f"locale check passed under {comma_locale}")
+else:
+    print("locale check skipped: no decimal-comma locale installed")
+
+# Text columns come back as text, sorted by id
+import warnings
+
+ELEMENTS = ["C", "O", "Fe", "H", "Na", "Uuo_very_long_label_x"]
+
+def text_dump(path: str, n_frames: int = 3, n_atoms: int = 30, seed: int = 0) -> list[dict]:
+    rng = np.random.default_rng(seed)
+    elements = rng.choice(ELEMENTS, n_atoms)
+    truth = []
+    with open(path, "w") as f:
+        for step in range(n_frames):
+            ids = rng.permutation(np.arange(1, n_atoms + 1))
+            q = rng.normal(0, 1, n_atoms)
+            xyz = rng.uniform(0, 10, (n_atoms, 3))
+            f.write(f"ITEM: TIMESTEP\n{step * 10}\nITEM: NUMBER OF ATOMS\n{n_atoms}\n")
+            f.write("ITEM: BOX BOUNDS pp pp pp\n0 10\n0 10\n0 10\n")
+            f.write("ITEM: ATOMS id type element x y z q\n")
+            for r, i in enumerate(ids):
+                e = elements[i - 1]
+                values = [repr(float(v)) for v in (*xyz[r], q[r])]
+                f.write(f"{i} {e.lower()}t {e} " + " ".join(values) + "\n")
+            order = np.argsort(ids)
+            truth.append({'q': q[order], 'xyz': xyz[order]})
+    return elements, truth
+
+path = os.path.join(TMP_DIR, "text.lammpstrj")
+elements, truth = text_dump(path)
+u = lammpsx.Universe(path, additional_columns=True)
+assert list(u.atoms.elements) == list(elements)
+assert list(u.atoms.types) == [e.lower() + "t" for e in elements]
+assert u.atoms.elements.dtype.kind == "U"
+assert len(u.select_atoms("type fet")) == list(elements).count("Fe")
+for ts, want in zip(u.trajectory, truth):
+    assert sorted(ts.data) == ["element", "q", "step", "time", "type"], sorted(ts.data)
+    assert list(ts.data['element']) == list(elements)
+    assert np.array_equal(ts.data['q'], want['q'])
+    assert np.array_equal(ts.positions, want['xyz'])
+    assert ts.data['time'] == ts.data['step'] * ts.dt
+assert list(u.trajectory.read_text(1, "element")) == list(elements)
+
+# Text read as numbers names the column
+try:
+    u.trajectory.read_columns(0, ["x", "element"])
+    raise AssertionError("element read as a number should fail")
+except lammpsx.LammpsxError as e:
+    assert "'element'" in str(e) and "read_text" in str(e), e
+
+broken = os.path.join(TMP_DIR, "text_broken.lammpstrj")
+lines = open(path).read().split("\n")
+lines[-3] = " ".join(lines[-3].split()[:-1] + ["oops"])
+open(broken, "w").write("\n".join(lines))
+u = lammpsx.Universe(broken, additional_columns=["q"])
+try:
+    u.trajectory[2]
+    raise AssertionError("a word in the q column should fail")
+except lammpsx.LammpsxError as e:
+    assert "'q'" in str(e) and "line" in str(e), e
+
+# A missing column warns, as in MDAnalysis; unwrapping without image flags is an error
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    u = lammpsx.Universe(path, additional_columns=["q", "nope"])
+assert any("nope" in str(w.message) for w in caught)
+assert sorted(u.trajectory.ts.data) == ["q", "step", "time"]
+try:
+    lammpsx.Universe(path, unwrap_images=True)
+    raise AssertionError("unwrap_images without ix iy iz should fail")
+except ValueError:
+    pass
+
+# additional_columns=True picks what MDAnalysis picks
+try:
+    import MDAnalysis as mda
+except ImportError:
+    mda = None
+if mda is not None:
+    path = os.path.join(TMP_DIR, "mda_extra.lammpstrj")
+    write_dump(path, n_frames=2, n_atoms=40,
+               columns=("id", "type", "x", "y", "z", "ix", "iy", "iz", "vx", "vy", "vz", "c_pe"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        theirs = mda.Universe(path, format="LAMMPSDUMP", additional_columns=True)
+    ours = lammpsx.Universe(path, additional_columns=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        pairs = [(dict(a.data), dict(b.data)) for a, b in zip(theirs.trajectory, ours.trajectory)]
+    for a, b in pairs:
+        assert sorted(a) == sorted(b), (sorted(a), sorted(b))
+        for key in a:
+            assert np.allclose(np.asarray(a[key], dtype=float), b[key]), key
+
+# Many files: patterns by timestep, lists in order, processor files merged
+def frames_of(path: str) -> list[str]:
+    text = open(path).read()
+    return ["ITEM: TIMESTEP" + part for part in text.split("ITEM: TIMESTEP")[1:]]
+
+def split_frame(frame: str, n_parts: int, rng) -> list[str]:
+    lines = frame.rstrip("\n").split("\n")
+    header, rows = lines[:9], lines[9:]
+    cuts = np.sort(rng.integers(0, len(rows) + 1, n_parts - 1))
+    parts = np.split(np.array(rows, dtype=object), cuts)
+    out = []
+    for part in parts:
+        head = header.copy()
+        head[3] = str(len(part))
+        out.append("\n".join(head + list(part)) + "\n")
+    return out
+
+def everything_of(target, **kw) -> list:
+    try:
+        u = lammpsx.Universe(target, cache_index=False, **kw)
+    except (lammpsx.LammpsxError, ValueError) as e:
+        return [str(e)]
+    seen = [list(u.atoms.ids), list(u.atoms.types) if u.atoms.types is not None else None]
+    group = u.atoms[::3]
+    seen.append(u.trajectory.timeseries().tobytes())
+    seen.append(u.trajectory.timeseries(group).tobytes())
+    for ts in u.trajectory:
+        seen.append((ts.frame, ts.data['step'], ts.positions.tobytes(), ts.dimensions.tobytes(),
+                     None if ts.velocities is None else ts.velocities.tobytes(),
+                     {k: np.asarray(v).tobytes() for k, v in ts.data.items()}))
+    return seen
+
+rng = np.random.default_rng(3)
+for case, columns in enumerate([("id", "type", "x", "y", "z", "vx", "vy", "vz", "c_pe"),
+                                ("id", "type", "xs", "ys", "zs", "ix", "iy", "iz")]):
+    whole = os.path.join(TMP_DIR, f"whole_{case}.lammpstrj")
+    write_dump(whole, n_frames=4, n_atoms=50, columns=columns, triclinic=case == 1, seed=case)
+    kw = {'additional_columns': True, 'unwrap_images': case == 1}
+    want = everything_of(whole, **kw)
+
+    # Named so text sorting would get the order wrong
+    folder = os.path.join(TMP_DIR, f"steps_{case}")
+    os.mkdir(folder)
+    frames = frames_of(whole)
+    steps = [int(frame.split("\n")[1]) for frame in frames]
+    for frame, step in zip(frames, steps):
+        open(os.path.join(folder, f"dump.{step * 10 + 2}.lammpstrj"), "w").write(frame)
+    assert everything_of(os.path.join(folder, "dump.*.lammpstrj"), **kw) == want, case
+
+    listed = [os.path.join(folder, f"dump.{step * 10 + 2}.lammpstrj") for step in steps]
+    assert everything_of(listed, **kw) == want, case
+    backwards = everything_of(listed[::-1], **kw)
+    assert backwards[2] != want[2]
+
+    folder = os.path.join(TMP_DIR, f"procs_{case}")
+    os.mkdir(folder)
+    shares = [split_frame(frame, 3, rng) for frame in frames]
+    for proc in range(3):
+        with open(os.path.join(folder, f"dump.{proc}.lammpstrj"), "w") as f:
+            f.write("".join(share[proc] for share in shares))
+    assert everything_of(os.path.join(folder, "dump.%.lammpstrj"), **kw) == want, case
+
+    folder = os.path.join(TMP_DIR, f"both_{case}")
+    os.mkdir(folder)
+    for share, step in zip(shares, steps):
+        for proc in range(3):
+            open(os.path.join(folder, f"d.{step}.{proc}.lammpstrj"), "w").write(share[proc])
+    assert everything_of(os.path.join(folder, "d.*.%.lammpstrj"), **kw) == want, case
+
+path = os.path.join(TMP_DIR, "text_whole.lammpstrj")
+text_dump(path, n_frames=2, n_atoms=20, seed=4)
+folder = os.path.join(TMP_DIR, "text_procs")
+os.mkdir(folder)
+shares = [split_frame(frame, 2, rng) for frame in frames_of(path)]
+for proc in range(2):
+    open(os.path.join(folder, f"t.{proc}"), "w").write("".join(share[proc] for share in shares))
+assert everything_of(os.path.join(folder, "t.%"), additional_columns=True) == \
+       everything_of(path, additional_columns=True)
+
+# Broken sets are errors
+folder = os.path.join(TMP_DIR, "repeat")
+os.mkdir(folder)
+frame = frames_of(os.path.join(TMP_DIR, "whole_0.lammpstrj"))[0]
+open(os.path.join(folder, "a.1.lammpstrj"), "w").write(frame)
+open(os.path.join(folder, "a.2.lammpstrj"), "w").write(frame)
+for target in (os.path.join(folder, "a.*.lammpstrj"), os.path.join(folder, "none.*")):
+    try:
+        lammpsx.Universe(target)
+        raise AssertionError(f"{target} should fail")
+    except lammpsx.LammpsxError:
+        pass
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    u = lammpsx.Universe([os.path.join(folder, "a.1.lammpstrj"), os.path.join(folder, "a.2.lammpstrj")])
+assert len(u.trajectory) == 2 and any("timestep" in str(w.message) for w in caught)
+
+for change in ("step", "box", "columns", "frames"):
+    folder = os.path.join(TMP_DIR, f"bad_{change}")
+    os.mkdir(folder)
+    shares = [split_frame(f, 2, rng) for f in frames_of(os.path.join(TMP_DIR, "whole_0.lammpstrj"))]
+    second = "".join(share[1] for share in shares)
+    if change == "step":
+        step = second.split("\n")[1]
+        second = second.replace(f"ITEM: TIMESTEP\n{step}\n", f"ITEM: TIMESTEP\n{step}7\n", 1)
+    elif change == "box":
+        second = second.replace("ITEM: BOX BOUNDS pp pp pp\n", "ITEM: BOX BOUNDS pp pp pp\n-1 ", 1)
+        second = second.replace("-1 0", "-1", 1)
+    elif change == "columns":
+        second = second.replace("ITEM: ATOMS id type x y", "ITEM: ATOMS id type y x", 1)
+    else:
+        second = "".join(share[1] for share in shares[:-1])
+    open(os.path.join(folder, "p.0"), "w").write("".join(share[0] for share in shares))
+    assert second != "".join(share[1] for share in shares) or change == "frames"
+    open(os.path.join(folder, "p.1"), "w").write(second)
+    try:
+        lammpsx.Universe(os.path.join(folder, "p.%"))
+        raise AssertionError(f"processor files with another {change} should fail")
+    except lammpsx.LammpsxError:
+        pass
+
+# A run cut off mid-write: the incomplete last frame is dropped
+folder = os.path.join(TMP_DIR, "cut")
+os.mkdir(folder)
+shares = [split_frame(f, 2, rng) for f in frames_of(os.path.join(TMP_DIR, "whole_0.lammpstrj"))]
+open(os.path.join(folder, "c.0"), "w").write("".join(share[0] for share in shares))
+cut = "".join(share[1] for share in shares)
+open(os.path.join(folder, "c.1"), "w").write(cut[:cut.rstrip("\n").rfind("\n", 0, -1)])
+u = lammpsx.Universe(os.path.join(folder, "c.%"))
+assert len(u.trajectory) == 3 and u.trajectory.truncated_frames >= 1
+
+# Data files written by LAMMPS (tests/lammps/in.small, in.atomic)
+HERE = os.path.dirname(os.path.abspath(__file__))
+SMALL_DATA = os.path.join(HERE, "lammps", "small.data")
+SMALL_DUMP = os.path.join(HERE, "lammps", "small.lammpstrj")
+ATOMIC_DATA = os.path.join(HERE, "lammps", "atomic.data")
+
+def atoms_rows(path: str) -> dict:
+    lines = open(path).read().split("\n")
+    start = next(k for k, line in enumerate(lines) if line.startswith("Atoms"))
+    rows = {}
+    for line in lines[start + 2:]:
+        if not line.strip():
+            break
+        fields = line.split()
+        rows[int(fields[0])] = fields
+    return rows
+
+rows = atoms_rows(SMALL_DATA)
+u = lammpsx.Universe(SMALL_DATA)
+ids = sorted(rows)
+assert list(u.atoms.ids) == ids and len(u.trajectory) == 1
+assert list(u.atoms.resids) == [int(rows[i][1]) for i in ids]
+assert list(u.atoms.types) == [rows[i][2] for i in ids]
+assert np.array_equal(u.atoms.charges, [float(rows[i][3]) for i in ids])
+assert np.array_equal(u.atoms.positions, [[float(v) for v in rows[i][4:7]] for i in ids])
+assert set(u.atoms.masses) == {1.0, 2.5}
+assert len(u.bonds) == 36 and len(u.angles) == 1 and len(u.dihedrals) == 0
+assert u.trajectory.ts.velocities.shape == (len(ids), 3)
+
+first = u.atoms[:1]
+assert all(0 in entry for entry in first.bonds.indices) and len(first.bonds) <= len(u.bonds)
+
+if mda is not None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        theirs = mda.Universe(SMALL_DATA)
+    assert np.array_equal(theirs.atoms.ids, u.atoms.ids)
+    assert np.array_equal(theirs.atoms.resids, u.atoms.resids)
+    assert list(theirs.atoms.types) == list(u.atoms.types)
+    assert np.allclose(theirs.atoms.charges, u.atoms.charges)
+    assert np.array_equal(theirs.atoms.masses, u.atoms.masses)
+    assert sorted(map(tuple, theirs.bonds.indices)) == sorted(map(tuple, u.bonds.indices))
+    assert sorted(map(tuple, theirs.angles.indices)) == sorted(map(tuple, u.angles.indices))
+    assert np.allclose(theirs.atoms.positions, u.atoms.positions, atol=1e-5)
+    # MDAnalysis converts data-file velocities to A/ps; lammpsx keeps them as written
+    assert np.allclose(theirs.trajectory.ts.velocities, 1000 * u.trajectory.ts.velocities,
+                       rtol=1e-6)
+    assert np.allclose(theirs.dimensions, u.trajectory.ts.dimensions, atol=1e-4)
+
+v = lammpsx.Universe(SMALL_DATA, SMALL_DUMP)
+plain = lammpsx.Universe(SMALL_DUMP)
+assert len(v.trajectory) == 4 and np.array_equal(v.atoms.masses, u.atoms.masses)
+for a, b in zip(v.trajectory, plain.trajectory):
+    assert a.positions.tobytes() == b.positions.tobytes()
+assert np.array_equal(v.trajectory.timeseries(), plain.trajectory.timeseries())
+for other in (os.path.join(TMP_DIR, "whole_0.lammpstrj"),):
+    try:
+        lammpsx.Universe(SMALL_DATA, other)
+        raise AssertionError("a dump of other atoms should not match the data file")
+    except ValueError:
+        pass
+
+# A dump as topology: atoms from the first, frames from the second
+w = lammpsx.Universe(SMALL_DUMP, SMALL_DUMP)
+assert np.array_equal(w.trajectory.timeseries(), plain.trajectory.timeseries())
+
+unwrapped = lammpsx.Universe(SMALL_DATA, unwrap_images=True).atoms.positions
+header = open(SMALL_DATA).read()
+lo_hi = [[float(v) for v in line.split()[:2]] for line in header.split("\n")
+         if line.endswith(("xlo xhi", "ylo yhi", "zlo zhi"))]
+xy, xz, yz = [float(v) for v in next(line for line in header.split("\n")
+                                     if line.endswith("xy xz yz")).split()[:3]]
+lx, ly, lz = [hi - lo for lo, hi in lo_hi]
+for k, i in enumerate(ids):
+    x, y, z = [float(v) for v in rows[i][4:7]]
+    nx, ny, nz = [int(v) for v in rows[i][7:10]]
+    want = [x + lx * nx + xy * ny + xz * nz, y + ly * ny + yz * nz, z + lz * nz]
+    assert np.array_equal(unwrapped[k], want), (i, unwrapped[k], want)
+
+# atom_style atomic: by its comment, by field count, and by atom_style
+rows = atoms_rows(ATOMIC_DATA)
+ids = sorted(rows)
+want = [[float(v) for v in rows[i][2:5]] for i in ids]
+no_comment = os.path.join(TMP_DIR, "atomic_no_comment.data")
+open(no_comment, "w").write(open(ATOMIC_DATA).read().replace("Atoms # atomic", "Atoms"))
+for path, style in ((ATOMIC_DATA, None), (no_comment, None), (no_comment, "id type x y z"),
+                    (no_comment, "atomic")):
+    u = lammpsx.Universe(path, atom_style=style)
+    assert list(u.atoms.ids) == ids and u.atoms.resids is None and u.atoms.charges is None
+    assert np.array_equal(u.atoms.positions, want), (path, style)
+    assert set(u.atoms.masses) == {1.0} and u.bonds is not None and len(u.bonds) == 0
+
+odd = os.path.join(TMP_DIR, "odd_style.data")
+open(odd, "w").write(open(ATOMIC_DATA).read().replace("Atoms # atomic", "Atoms # hybrid"))
+for path, style in ((odd, None), (ATOMIC_DATA, "id x y z")):
+    try:
+        lammpsx.Universe(path, atom_style=style)
+        raise AssertionError(f"{path} with {style} should fail")
+    except ValueError:
+        pass
+
+# Positions start at the box origin by default; absolute_coordinates=True keeps LAMMPS's
+from lammpsx.universe import box_vectors
+
+for case, (columns, triclinic) in enumerate([
+    (("id", "type", "x", "y", "z"), False), (("id", "type", "x", "y", "z"), True),
+    (("id", "xs", "ys", "zs"), False), (("id", "xs", "ys", "zs"), True),
+    (("id", "x", "y", "z", "ix", "iy", "iz"), True), (("id", "xu", "yu", "zu", "vx", "vy", "vz"), True),
+]):
+    path = os.path.join(TMP_DIR, f"origin_{case}.lammpstrj")
+    write_dump(path, n_frames=3, n_atoms=40, columns=columns, triclinic=triclinic, seed=case)
+    unwrap = "ix" in columns
+    shifted = lammpsx.Universe(path, unwrap_images=unwrap)
+    absolute = lammpsx.Universe(path, unwrap_images=unwrap, absolute_coordinates=True)
+    group = shifted.atoms[::4]
+    for a, b in zip(shifted.trajectory, absolute.trajectory):
+        origin = box_vectors(absolute.trajectory._frame_info(a.frame)[2])[0]
+        assert np.any(origin != 0)
+        want = np.column_stack([b.positions[:, k] - origin[k] for k in range(3)])
+        assert a.positions.tobytes() == want.tobytes(), (columns, triclinic, a.frame)
+        series = shifted.trajectory.timeseries(group, start=a.frame, stop=a.frame + 1)[0]
+        assert series.tobytes() == want[group.indices].tobytes()
+    assert np.array_equal(shifted.trajectory.timeseries()[-1], want)
+
+    if mda is not None and not unwrap:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            theirs = mda.Universe(path, format="LAMMPSDUMP")
+            frames = [ts.positions.copy() for ts in theirs.trajectory]
+        # MDAnalysis subtracts the origin twice for scaled positions
+        twice = origin if "xs" in columns else np.zeros(3)
+        for got, their in zip(shifted.trajectory.timeseries(), frames):
+            assert np.allclose(got - twice, their, atol=2e-4), (columns, triclinic)
+
+# +0.0 origin skips the shift; -0.0 is still subtracted
+for lo in ("0.0", "-0.0"):
+    path = os.path.join(TMP_DIR, f"zero_origin{lo}.lammpstrj")
+    with open(path, "w") as f:
+        f.write(f"ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n2\nITEM: BOX BOUNDS pp pp pp\n")
+        f.write(f"{lo} 10\n{lo} 10\n{lo} 10\nITEM: ATOMS id x y z\n1 -0.0 1.5 0\n2 2.5 -0.0 3\n")
+    got = lammpsx.Universe(path).atoms.positions
+    want = np.array([[-0.0, 1.5, 0.0], [2.5, -0.0, 3.0]]) - float(lo)
+    assert got.tobytes() == want.tobytes(), (lo, got)
+    assert lammpsx.Universe(path).trajectory.timeseries()[0].tobytes() == want.tobytes()
+
+folder = os.path.join(TMP_DIR, "origin_procs")
+os.mkdir(folder)
+whole = os.path.join(TMP_DIR, "origin_4.lammpstrj")
+shares = [split_frame(f, 3, rng) for f in frames_of(whole)]
+for proc in range(3):
+    open(os.path.join(folder, f"o.{proc}"), "w").write("".join(share[proc] for share in shares))
+for absolute in (False, True):
+    a = lammpsx.Universe(os.path.join(folder, "o.%"), unwrap_images=True, absolute_coordinates=absolute)
+    b = lammpsx.Universe(whole, unwrap_images=True, absolute_coordinates=absolute)
+    assert a.trajectory.timeseries().tobytes() == b.trajectory.timeseries().tobytes()
+
+# A data file's frame is not shifted, as in MDAnalysis
+moved = os.path.join(TMP_DIR, "moved.data")
+text = open(ATOMIC_DATA).read()
+lo, hi = [float(v) for v in next(l for l in text.split("\n") if l.endswith("xlo xhi")).split()[:2]]
+text = text.replace(f"{lo:g} {hi!r} xlo xhi", f"-3.5 {hi - 3.5!r} xlo xhi")
+assert "-3.5" in text
+open(moved, "w").write(text)
+assert np.array_equal(lammpsx.Universe(moved).atoms.positions, lammpsx.Universe(ATOMIC_DATA).atoms.positions)
+if mda is not None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        theirs = mda.Universe(moved, atom_style="id type x y z")
+    assert np.allclose(theirs.atoms.positions, lammpsx.Universe(moved).atoms.positions, atol=1e-5)
+
+print(f"all {passed} generated cases + error cases passed")

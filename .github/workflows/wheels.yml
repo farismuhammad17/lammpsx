@@ -1,0 +1,98 @@
+# A push to main starting with "v" makes a draft release; publishing it uploads to PyPI
+name: wheels
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+jobs:
+  wheels:
+    if: github.event_name != 'release'
+    name: wheels on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install cibuildwheel
+      - run: python -m cibuildwheel --output-dir wheelhouse
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.os }}
+          path: wheelhouse/*.whl
+
+  fuzz:
+    if: github.event_name != 'release'
+    uses: ./.github/workflows/fuzz.yml
+
+  sdist:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx run build --sdist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+
+  draft:
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      startsWith(github.event.head_commit.message, 'v')
+    needs: [wheels, sdist, fuzz]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - name: Draft release of the version in the code
+        run: |
+          tag="v$(sed -n 's/^__version__ = "\(.*\)"/\1/p' lammpsx/__init__.py)"
+          found=$(gh api "repos/$REPO/releases" --paginate \
+                  --jq ".[] | select(.tag_name == \"$tag\") | \"\(.id) \(.draft)\"")
+          if [ -n "$found" ]; then
+            set -- $found
+            if [ "$2" != "true" ]; then
+              echo "$tag is already released: raise __version__ in lammpsx/__init__.py"
+              exit 1
+            fi
+            echo "replacing the earlier draft of $tag"
+            gh api -X DELETE "repos/$REPO/releases/$1"
+          fi
+          gh release create "$tag" dist/* --repo "$REPO" --draft --target "$GITHUB_SHA" \
+            --title "$tag" --generate-notes
+
+  publish:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: >-
+          gh release download "${{ github.event.release.tag_name }}"
+          --repo "${{ github.repository }}" --dir dist
+          --pattern "*.whl" --pattern "*.tar.gz"
+      - run: ls -l dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

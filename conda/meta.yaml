@@ -1,0 +1,44 @@
+# conda build conda/
+{% set pyproject = load_file_data("../pyproject.toml") %}
+{% set version = load_file_regex(load_file="../lammpsx/__init__.py",
+                                 regex_pattern='__version__ = "([^"]+)"').group(1) %}
+
+package:
+  name: lammpsx
+  version: {{ version }}
+
+source:
+  path: ..
+
+build:
+  number: 0
+  script:
+    - set CC=clang     # [win]
+    - {{ PYTHON }} -m pip install . -vv --no-deps --no-build-isolation
+
+requirements:
+  build:
+    - {{ compiler('c') }}
+    - clang            # [win]
+  host:
+    - python >=3.10
+    - pip
+    - setuptools >=77
+  run:
+    - python >=3.10
+    - numpy >=1.24
+
+test:
+  imports:
+    - lammpsx
+  source_files:
+    - tests
+  commands:
+    - python tests/test_lammpsx.py
+
+about:
+  home: https://lammpsx.farismuhd.dev
+  dev_url: https://github.com/farismuhammad17/lammpsx
+  license: MIT
+  license_file: LICENSE
+  summary: {{ pyproject["project"]["description"] }}

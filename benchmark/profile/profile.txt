@@ -1,0 +1,29 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 19K of event 'armv8_pmuv3_0/cycles/Pu'
+# Event count (approx.): 4500777217
+#
+# Overhead  Command  Shared Object                                       Symbol                                     
+# ........  .......  ..................................................  ...........................................
+#
+    28.67%  python3  _lammpsx.so                                         [.] scan_row_simd
+    11.65%  python3  _lammpsx.so                                         [.] parse_f64_at
+    10.90%  python3  _lammpsx.so                                         [.] read_digits
+    10.05%  python3  _lammpsx.so                                         [.] digit_run
+     8.61%  python3  _lammpsx.so                                         [.] movemask
+     5.91%  python3  libscipy_openblas64_-1b7162d6.so                    [.] blas_thread_server
+     5.61%  python3  _lammpsx.so                                         [.] read_rows
+     2.90%  python3  _lammpsx.so                                         [.] newline_bits
+     2.80%  python3  _lammpsx.so                                         [.] classify
+     2.55%  python3  _lammpsx.so                                         [.] parse_i64_at
+     1.90%  python3  _lammpsx.so                                         [.] skip_lines_simd
+     1.73%  python3  _lammpsx.so                                         [.] next_block
+     0.69%  python3  _lammpsx.so                                         [.] scan_row
+
+
+#
+# (Cannot load tips.txt file, please install perf!)
+#

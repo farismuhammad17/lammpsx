@@ -1,0 +1,75 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lammpsx"
+dynamic = ["version"]
+description = "The fastest LAMMPS dump reader: a C core with an MDAnalysis-style API, exact to the bit"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Faris Muhammad" }]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+keywords = [
+    "lammps", "molecular dynamics", "trajectory", "dump",
+    "lammpstrj", "mdanalysis", "parser", "simd",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.optional-dependencies]
+mdanalysis = ["MDAnalysis>=2.0"]
+test = ["MDAnalysis>=2.0"]
+benchmark = [
+    "MDAnalysis>=2.0", "ase>=3.22", "ovito>=3.9", "matplotlib>=3.5",
+    "mdapy>=2.2; python_version >= '3.12'",
+]
+dev = [
+    "MDAnalysis>=2.0", "ase>=3.22", "ovito>=3.9", "matplotlib>=3.5",
+    "mdapy>=2.2; python_version >= '3.12'",
+    "lammps", "build",
+]
+all = [
+    "MDAnalysis>=2.0", "ase>=3.22", "ovito>=3.9", "matplotlib>=3.5",
+    "mdapy>=2.2; python_version >= '3.12'",
+    "lammps", "build",
+]
+
+[project.urls]
+Homepage = "https://lammpsx.farismuhd.dev"
+Source = "https://github.com/farismuhammad17/lammpsx"
+Issues = "https://github.com/farismuhammad17/lammpsx/issues"
+Benchmark = "https://github.com/farismuhammad17/lammpsx/tree/main/benchmark/results"
+Porting = "https://github.com/farismuhammad17/lammpsx/tree/main/Porting"
+
+[tool.setuptools]
+packages = ["lammpsx"]
+
+[tool.setuptools.dynamic]
+version = { attr = "lammpsx.__version__" }
+
+# py3-none-<platform>: one Python per platform builds the wheel
+[tool.cibuildwheel]
+build = "cp312-*"
+skip = "*-win32 *_i686"
+test-command = "python {project}/tests/run_tests.py"
+
+[tool.cibuildwheel.windows]
+environment = { CC = "clang" }
+
+[tool.cibuildwheel.macos]
+archs = ["x86_64", "arm64"]
+# Can't run on an Apple silicon runner
+test-skip = "*-macosx_x86_64"

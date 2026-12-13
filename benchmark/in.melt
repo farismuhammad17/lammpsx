@@ -1,0 +1,32 @@
+# 3d Lennard-Jones melt, from the LAMMPS examples/melt input
+#
+# Variables, given with -var on the command line:
+#   cells   fcc unit cells per side; atoms = 4 * cells^3
+#   frames  frames written, including step 0
+#   every   steps between frames
+#   file    dump file to write
+
+units           lj
+atom_style      atomic
+
+lattice         fcc 0.8442
+region          box block 0 ${cells} 0 ${cells} 0 ${cells}
+create_box      1 box
+create_atoms    1 box
+mass            1 1.0
+
+velocity        all create 3.0 87287 loop geom
+
+pair_style      lj/cut 2.5
+pair_coeff      1 1 1.0 1.0 2.5
+
+neighbor        0.3 bin
+neigh_modify    every 20 delay 0 check no
+
+fix             1 all nve
+
+dump            1 all custom ${every} ${file} id type x y z ix iy iz vx vy vz
+thermo          ${every}
+
+variable        steps equal (${frames}-1)*${every}
+run             ${steps}

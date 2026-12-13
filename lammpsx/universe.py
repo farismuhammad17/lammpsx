@@ -1,0 +1,914 @@
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+import warnings
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+
+from lammpsx._lib import LammpsxError, check, lib
+from lammpsx.data import read_data
+from lammpsx.files import DumpFiles, index_path, is_pattern
+
+LX_SCALED = 1  # lx_read_positions flags
+LX_SHIFT = 2
+
+# "auto" takes the first one a frame has
+COORDINATE_CONVENTIONS = {
+    "unscaled": ["x", "y", "z"],
+    "scaled": ["xs", "ys", "zs"],
+    "unwrapped": ["xu", "yu", "zu"],
+    "scaled_unwrapped": ["xsu", "ysu", "zsu"],
+}
+IMAGE_COLUMNS = ["ix", "iy", "iz"]
+VELOCITY_COLUMNS = ["vx", "vy", "vz"]
+FORCE_COLUMNS = ["fx", "fy", "fz"]
+
+# Left out of additional_columns=True, as in MDAnalysis
+MDANALYSIS_COLUMNS = {"id", *VELOCITY_COLUMNS, *FORCE_COLUMNS,
+                      *(name for group in COORDINATE_CONVENTIONS.values() for name in group)}
+
+SELECTION_RANGE = re.compile(r"^(-?\d+)(?:[:-](-?\d+))?$")
+
+def default_threads() -> int:
+    "LAMMPSX_NUM_THREADS, else the cores this process may use"
+    value = os.environ.get("LAMMPSX_NUM_THREADS")
+    if value:
+        if not value.isdigit() or int(value) < 1:
+            raise ValueError(f"LAMMPSX_NUM_THREADS must be a whole number >= 1, not {value!r}")
+        return int(value)
+
+    if hasattr(os, "process_cpu_count"):
+        return os.process_cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0)) or 1
+    return os.cpu_count() or 1
+
+def selection_mask(values: np.ndarray, selection: list[str], keyword: str) -> np.ndarray:
+    mask = np.zeros(len(values), dtype=bool)
+    for item in selection:
+        match = SELECTION_RANGE.match(item)
+        if not match:
+            raise ValueError(f"cannot read {item!r} in a {keyword!r} selection")
+
+        low = int(match.group(1))
+        high = int(match.group(2)) if match.group(2) is not None else low
+        mask |= (values >= low) & (values <= high)
+
+    return mask
+
+def box_vectors(box: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    "LAMMPS box to (origin, edge vectors); a triclinic box's bounds have the tilt in them"
+    (xlo, xhi, xy), (ylo, yhi, xz), (zlo, zhi, yz) = box
+
+    xlo -= min(0.0, xy, xz, xy + xz)
+    xhi -= max(0.0, xy, xz, xy + xz)
+    ylo -= min(0.0, yz)
+    yhi -= max(0.0, yz)
+
+    origin = np.array([xlo, ylo, zlo])
+    vectors = np.array([
+        [xhi - xlo, 0.0, 0.0],
+        [xy, yhi - ylo, 0.0],
+        [xz, yz, zhi - zlo],
+    ])
+    return origin, vectors
+
+def box_dimensions(box: np.ndarray) -> np.ndarray:
+    return vector_dimensions(box_vectors(box)[1])
+
+def vector_dimensions(vectors: np.ndarray) -> np.ndarray:
+    "[lx, ly, lz, alpha, beta, gamma] from edge vectors"
+    lx, ly, lz = vectors[0, 0], vectors[1, 1], vectors[2, 2]
+    xy, xz, yz = vectors[1, 0], vectors[2, 0], vectors[2, 1]
+
+    a = lx
+    b = np.sqrt(ly ** 2 + xy ** 2)
+    c = np.sqrt(lz ** 2 + xz ** 2 + yz ** 2)
+
+    alpha = np.degrees(np.arccos((xy * xz + ly * yz) / (b * c)))
+    beta = np.degrees(np.arccos(xz / c))
+    gamma = np.degrees(np.arccos(xy / b))
+
+    return np.array([a, b, c, alpha, beta, gamma])
+
+def real_positions(coords: np.ndarray, images: np.ndarray | None, convention: str,
+                   box: np.ndarray, shift: bool = False) -> np.ndarray:
+    """
+    Scaled and image-flag conversion in LAMMPS's order, the same arithmetic as the C core.
+    Elementwise rather than @, which would start OpenBLAS threads on every core.
+    """
+
+    if images is None and not convention.startswith("scaled") and not shift:
+        return coords
+
+    origin, vectors = box_vectors(box)
+    return real_positions_in(coords, images, convention.startswith("scaled"), origin, vectors,
+                             shift)
+
+def real_positions_in(coords: np.ndarray, images: np.ndarray | None, scaled: bool,
+                      origin: np.ndarray, vectors: np.ndarray,
+                      shift: bool = False) -> np.ndarray:
+    xlo, ylo, zlo = origin
+    lx, ly, lz = vectors[0, 0], vectors[1, 1], vectors[2, 2]
+    xy, xz, yz = vectors[1, 0], vectors[2, 0], vectors[2, 1]
+
+    x, y, z = coords[:, 0], coords[:, 1], coords[:, 2]
+    if scaled:
+        x = lx * coords[:, 0] + xy * coords[:, 1] + xz * coords[:, 2] + xlo
+        y = ly * coords[:, 1] + yz * coords[:, 2] + ylo
+        z = lz * coords[:, 2] + zlo
+    if images is not None:
+        x = x + lx * images[:, 0] + xy * images[:, 1] + xz * images[:, 2]
+        y = y + ly * images[:, 1] + yz * images[:, 2]
+        z = z + lz * images[:, 2]
+    if shift:
+        x, y, z = x - xlo, y - ylo, z - zlo
+
+    return np.column_stack([x, y, z])
+
+class Timestep:
+    "The current frame, refilled in place on every move: copy an array to keep it."
+    def __init__(self, dt: float):
+        self.frame = -1
+        self.time = 0.0
+        self.dt = dt
+        self.n_atoms = 0
+        self.positions = None
+        self.velocities = None
+        self.forces = None
+        self.dimensions = np.zeros(6)
+        self.data = {}
+
+    def __repr__(self):
+        return f"<Timestep {self.frame} with {self.n_atoms} atoms>"
+
+    @property
+    def has_positions(self) -> bool:
+        return self.positions is not None
+
+    @property
+    def has_velocities(self) -> bool:
+        return self.velocities is not None
+
+    @property
+    def has_forces(self) -> bool:
+        return self.forces is not None
+
+class DumpReader:
+    """
+    LAMMPS dumps frame by frame, MDAnalysis style; see Universe for the arguments.
+    Opening indexes every frame without parsing atoms, so any frame is a jump away.
+    """
+
+    def __init__(self, filename, additional_columns: list[str] | bool | None = None,
+                 dt: float = 1.0, lammps_coordinate_convention: str = "auto",
+                 unwrap_images: bool = False, cache_index: bool = True,
+                 absolute_coordinates: bool = False):
+        if lammps_coordinate_convention not in ("auto", *COORDINATE_CONVENTIONS):
+            raise ValueError(f"unknown lammps_coordinate_convention "
+                             f"{lammps_coordinate_convention!r}")
+
+        self.additional_columns = additional_columns
+        self.lammps_coordinate_convention = lammps_coordinate_convention
+        self.unwrap_images = unwrap_images
+        self.absolute_coordinates = absolute_coordinates
+        self._text = {}
+
+        self._files = DumpFiles(filename, cache_index)
+        self.filenames = self._files.filenames
+        many = isinstance(filename, (list, tuple))
+        self.filename = self.filenames[0] if many else os.fspath(filename)
+        self.n_frames = len(self._files.frames)
+        self.truncated_frames = self._files.truncated
+        if self.n_frames == 0:
+            raise LammpsxError(f"no complete frames in {self.filename}")
+
+        missing = [name for name in self._asked_columns() if name not in self.columns(0)]
+        if missing:
+            warnings.warn("Some of the additional columns are not present in the file, they "
+                          f"will be ignored: {missing}")
+
+        self.ts = Timestep(dt)
+        self._read_frame(0)
+        self.n_atoms = self.ts.n_atoms
+
+    def __repr__(self):
+        return f"<DumpReader {self.filename!r} with {self.n_frames} frames of " \
+               f"{self.n_atoms} atoms>"
+
+    @property
+    def dt(self) -> float:
+        return self.ts.dt
+
+    def __len__(self):
+        return self.n_frames
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def __del__(self):
+        self.close()
+
+    def close(self) -> None:
+        if getattr(self, "_files", None):
+            self._files.close()
+
+    @property
+    def frame(self) -> int:
+        return self.ts.frame
+
+    def columns(self, index: int) -> list[str]:
+        return self._files.columns(index)
+
+    def is_text(self, name: str, index: int = 0) -> bool:
+        "Whether a column holds text, judged once from its first value"
+        if name not in self._text:
+            columns = self.columns(index)
+            first = self._files.read_text(index, columns.index(name))[:1]
+            value = ctypes.c_double()
+            raw = first[0].encode() if len(first) else b"0"
+            self._text[name] = not lib.lx_parse_f64(raw, len(raw), ctypes.byref(value))
+        return self._text[name]
+
+    def read_text(self, index: int, name: str) -> np.ndarray:
+        "A column as str, sorted by id"
+        columns = self.columns(index)
+        if name not in columns:
+            raise KeyError(f"column {name!r} not in frame {index}; available: {columns}")
+        return self._files.read_text(index, columns.index(name))
+
+    def read_columns(self, index: int, names: list[str], out: np.ndarray | None = None,
+                     dtype: type = np.float64, ids: np.ndarray | None = None) -> np.ndarray:
+        """
+        Numeric columns of a frame, sorted by id. dtype=np.int64 reads integers exactly;
+        ids reads only those atoms (ascending, float64 only).
+        """
+
+        columns = self.columns(index)
+        missing = [name for name in names if name not in columns]
+        if missing:
+            raise KeyError(f"column {missing[0]!r} not in frame {index}; available: {columns}")
+
+        n_atoms = self._frame_info(index)[1]
+        dtype = np.dtype(dtype)
+        if dtype not in (np.float64, np.int64):
+            raise ValueError(f"dtype must be float64 or int64, not {dtype}")
+        if ids is not None:
+            return self._read_ids(index, names, columns, np.asarray(ids), out, dtype)
+
+        if out is None:
+            out = np.empty((n_atoms, len(names)), dtype=dtype)
+        elif out.dtype != dtype:
+            raise ValueError(f"out has dtype {out.dtype}, expected {dtype}")
+
+        col_indices = np.array([columns.index(name) for name in names], dtype=np.int32)
+        try:
+            return self._files.read(index, col_indices, dtype, out)
+        except LammpsxError as e:
+            raise self._name_column(index, names, dtype, e) from None
+
+    def _name_column(self, index: int, names: list[str], dtype: np.dtype,
+                     error: LammpsxError) -> LammpsxError:
+        "Names the column at fault when one fails on its own"
+        if len(names) < 2:
+            return error
+
+        failing = []
+        for name in names:
+            try:
+                self.read_columns(index, [name], dtype=dtype)
+            except LammpsxError:
+                failing.append(name)
+        if not failing or len(failing) == len(names):
+            return error
+
+        hint = " (it holds text: read it with read_text)" if self.is_text(failing[0], index) else ""
+        return LammpsxError(f"{error} in column {failing[0]!r}{hint}")
+
+    def _read_ids(self, index: int, names: list[str], columns: list[str], ids: np.ndarray,
+                  out: np.ndarray | None, dtype: np.dtype) -> np.ndarray:
+        if dtype != np.float64:
+            raise ValueError("reading by ids gives float64 only")
+        if ids.ndim != 1 or (len(ids) > 1 and np.any(np.diff(ids) <= 0)):
+            raise ValueError("ids must be a 1D array, ascending with no repeats")
+
+        ids = np.ascontiguousarray(ids, dtype=np.int64)
+        if out is None:
+            out = np.empty((len(ids), len(names)), dtype=np.float64)
+
+        # No id column: 1, 2, ... in file order
+        if "id" not in columns:
+            n_atoms = self._frame_info(index)[1]
+            if len(ids) and (ids[0] < 1 or ids[-1] > n_atoms):
+                raise LammpsxError(f"a selected atom id is not in this frame (frame {index})")
+            out[:] = self.read_columns(index, names)[ids - 1]
+            return out
+
+        col_indices = np.array([columns.index(name) for name in names], dtype=np.int32)
+        return self._files.read_ids(index, col_indices, ids, out)
+
+    def _read_real(self, index: int, names: list[str], scaled: bool,
+                   ids: np.ndarray | None = None, out: np.ndarray | None = None,
+                   shift: bool | None = None) -> np.ndarray:
+        """
+        Real positions, converted in C while parsing; frames over several files go through
+        real_positions instead.
+        """
+
+        shift = self._shift if shift is None else shift
+        columns = self.columns(index)
+        missing = [name for name in names if name not in columns]
+        if missing:
+            raise KeyError(f"column {missing[0]!r} not in frame {index}; available: {columns}")
+        n_atoms, box = self._frame_info(index)[1:3]
+
+        one = self._files.single(index)
+        if not one or (ids is not None and "id" not in columns):
+            table = self.read_columns(index, names, ids=ids)
+            positions = real_positions(table[:, 0:3], table[:, 3:6] if len(names) == 6 else None,
+                                       "scaled" if scaled else "unscaled", box, shift)
+            if out is None:
+                return positions
+            out[:] = positions
+            return out
+
+        if ids is not None:
+            ids = np.ascontiguousarray(ids, dtype=np.int64)
+        rows = n_atoms if ids is None else len(ids)
+        if out is None:
+            out = np.empty((rows, 3), dtype=np.float64)
+
+        handle, local = one
+        col_indices = np.array([columns.index(name) for name in names], dtype=np.int32)
+        error_line = ctypes.c_int64()
+        flags = (LX_SCALED if scaled else 0) | (LX_SHIFT if shift else 0)
+        code = lib.lx_read_positions(handle, local, col_indices, len(col_indices),
+                                     flags, None if ids is None else ids.ctypes.data,
+                                     0 if ids is None else len(ids), out.ctypes.data,
+                                     out.shape[0], error_line)
+        if code:
+            try:
+                check(code, self._files.where(index, self._files.frames[index][0][0],
+                                              error_line.value))
+            except LammpsxError as e:
+                raise self._name_column(index, names, np.dtype(np.float64), e) from None
+
+        return out
+
+    @property
+    def _shift(self) -> bool:
+        return not self.absolute_coordinates
+
+    def _shift_in(self, box: np.ndarray) -> bool:
+        "Subtracting +0.0 changes no bit, so a box at +0.0 is skipped; -0.0 is not"
+        return self._shift and box_vectors(box)[0].tobytes() != bytes(24)
+
+    def _frame_info(self, index: int) -> tuple:
+        return self._files.info(index)
+
+    def _asked_columns(self) -> list[str]:
+        if self.additional_columns in (None, True, False):
+            return []
+        return list(self.additional_columns)
+
+    def _extra_columns(self, columns: list[str]) -> list[str]:
+        if self.additional_columns is True:
+            return [name for name in columns if name not in MDANALYSIS_COLUMNS]
+        return [name for name in self._asked_columns() if name in columns]
+
+    def _coordinate_columns(self, columns: list[str]) -> tuple[list[str], str | None]:
+        convention = self.lammps_coordinate_convention
+        for name, group in COORDINATE_CONVENTIONS.items():
+            if convention in ("auto", name) and set(group) <= set(columns):
+                return group, name
+
+        return [], None
+
+    def _image_columns(self, columns: list[str], convention: str | None) -> list[str]:
+        "ix iy iz if asked for and the coordinates are wrapped"
+        if not self.unwrap_images:
+            return []
+        if not set(IMAGE_COLUMNS) <= set(columns):
+            raise ValueError("Trajectory must have image flag in order to unwrap.")
+        return IMAGE_COLUMNS if convention in ("unscaled", "scaled") else []
+
+    def _read_frame(self, index: int) -> Timestep:
+        ts = self.ts
+        step, n_atoms, box, triclinic = self._frame_info(index)
+        columns = self.columns(index)
+
+        coords, convention = self._coordinate_columns(columns)
+        images = self._image_columns(columns, convention)
+        velocities = VELOCITY_COLUMNS if set(VELOCITY_COLUMNS) <= set(columns) else []
+        forces = FORCE_COLUMNS if set(FORCE_COLUMNS) <= set(columns) else []
+        extras = self._extra_columns(columns)
+        texts = [name for name in extras if self.is_text(name, index)]
+        extras = [name for name in extras if name not in texts]
+
+        scaled = convention is not None and convention.startswith("scaled")
+        shift = self._shift_in(box)
+        convert = bool(images or scaled or shift)
+        alone = bool(coords) and convert and not (velocities or forces or extras)
+        names = ([] if alone else coords + images) + velocities + forces + extras
+        table = None
+        if names:
+            # Each column once, even if wanted twice
+            unique = list(dict.fromkeys(names))
+            table = self.read_columns(index, unique)
+            if len(unique) != len(names):
+                table = table[:, [unique.index(name) for name in names]]
+
+        ts.frame = index
+        ts.n_atoms = n_atoms
+        ts.time = step * ts.dt
+        ts.dimensions = box_dimensions(box)
+        ts.data = {'step': step, 'time': step * ts.dt}
+
+        groups = {'positions': None, 'velocities': None, 'forces': None}
+        at = 0 if alone else len(coords) + len(images)
+        if alone:
+            groups['positions'] = self._read_real(index, coords + images, scaled, shift=shift)
+        elif coords:
+            groups['positions'] = real_positions(table[:, 0:3], table[:, 3:6] if images else None,
+                                                 convention, box, shift)
+        if velocities:
+            groups['velocities'] = table[:, at:at + 3]
+            at += 3
+        if forces:
+            groups['forces'] = table[:, at:at + 3]
+            at += 3
+
+        for name, values in groups.items():
+            if values is None:
+                setattr(ts, name, None)
+                continue
+
+            current = getattr(ts, name)
+            if current is None or current.shape != (n_atoms, 3):
+                current = np.empty((n_atoms, 3), dtype=np.float64)
+                setattr(ts, name, current)
+
+            current[:] = values
+
+        for name in extras:
+            ts.data[name] = table[:, at].copy()
+            at += 1
+        for name in texts:
+            ts.data[name] = self.read_text(index, name)
+
+        return ts
+
+    def __getitem__(self, key: int | slice | list[int]):
+        if isinstance(key, slice):
+            return self._iter_frames(range(*key.indices(self.n_frames)))
+        if not isinstance(key, (int, np.integer)):
+            return self._iter_frames(list(key))
+
+        i = int(key)
+        if i < 0:
+            i += self.n_frames
+        if not 0 <= i < self.n_frames:
+            raise IndexError(f"frame {key} out of range for {self.n_frames} frames")
+
+        return self._read_frame(i)
+
+    def __iter__(self):
+        return self._iter_frames(range(self.n_frames))
+
+    def _iter_frames(self, indices):
+        "Rewinds at the end, like MDAnalysis"
+        try:
+            for i in indices:
+                yield self[i]
+        finally:
+            self.rewind()
+
+    def next(self) -> Timestep:
+        if self.ts.frame + 1 >= self.n_frames:
+            raise StopIteration
+        return self._read_frame(self.ts.frame + 1)
+
+    def rewind(self) -> Timestep:
+        return self._read_frame(0)
+
+    def timeseries(self, atomgroup: "AtomGroup | None" = None, start: int | None = None,
+                   stop: int | None = None, step: int | None = None, order: str = "fac",
+                   out: np.ndarray | None = None, threads: int | None = None) -> np.ndarray:
+        """
+        Positions over frames in one array, frames parsed in parallel. With an atomgroup only
+        its rows are parsed. out can be any array, a memmap included; a C-contiguous float64
+        one is filled in place.
+        """
+
+        threads = threads or default_threads()
+        if threads < 1:
+            raise ValueError(f"threads must be >= 1, not {threads}")
+
+        n_atoms, ids, order_back, every_id = self.n_atoms, None, None, None
+        if atomgroup is not None:
+            n_atoms = atomgroup.n_atoms
+            if np.array_equal(atomgroup.indices, np.arange(self.n_atoms)):
+                # All atoms: whole frames, by id only where the count changes
+                every_id = atomgroup.ids
+            else:
+                ids, order_back = np.unique(atomgroup.ids, return_inverse=True)
+                if len(ids) == n_atoms and np.array_equal(ids, atomgroup.ids):
+                    order_back = None
+
+        indices = range(*slice(start, stop, step).indices(self.n_frames))
+        axes = ["fac".index(axis) for axis in order]
+        shape = tuple((len(indices), n_atoms, 3)[axis] for axis in axes)
+
+        if out is None:
+            out = np.empty(shape, dtype=np.float64)
+        elif out.shape != shape:
+            raise ValueError(f"out must have shape {shape} for order {order!r}")
+
+        frames = np.transpose(out, np.argsort(axes))
+
+        def fill(k: int) -> None:
+            self._read_positions(indices[k], frames[k], ids, order_back, every_id)
+
+        threads = min(threads, max(len(indices), 1))
+        if threads == 1:
+            for k in range(len(indices)):
+                fill(k)
+            return out
+
+        with ThreadPoolExecutor(threads) as pool:
+            list(pool.map(fill, range(len(indices))))
+
+        return out
+
+    def _read_positions(self, index: int, dest: np.ndarray, ids: np.ndarray | None = None,
+                        order_back: np.ndarray | None = None,
+                        every_id: np.ndarray | None = None) -> None:
+        n_atoms, box = self._frame_info(index)[1:3]
+        if ids is None and n_atoms != self.n_atoms and every_id is not None:
+            ids = every_id
+        elif ids is None and n_atoms != self.n_atoms:
+            raise LammpsxError(f"atom count changes at frame {index} "
+                               f"({self.n_atoms} -> {n_atoms})")
+
+        columns = self.columns(index)
+        coords, convention = self._coordinate_columns(columns)
+        if not coords:
+            raise LammpsxError(f"no position columns in frame {index}; available: {columns}")
+        images = self._image_columns(columns, convention)
+
+        direct = dest.dtype == np.float64 and dest.flags.c_contiguous and order_back is None
+        scaled = convention.startswith("scaled")
+        shift = self._shift_in(box)
+        if images or scaled or shift:
+            positions = self._read_real(index, coords + images, scaled, ids,
+                                        out=dest if direct else None, shift=shift)
+        else:
+            positions = self.read_columns(index, coords, out=dest if direct else None, ids=ids)
+
+        if not direct:
+            dest[:] = positions if order_back is None else positions[order_back]
+
+class AtomGroup:
+    "Atoms of a Universe; positions and the like come from the current frame."
+    def __init__(self, universe: "Universe", indices: np.ndarray):
+        self.universe = universe
+        self.indices = indices
+
+    def __repr__(self):
+        return f"<AtomGroup with {self.n_atoms} atoms>"
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, key) -> "AtomGroup":
+        return AtomGroup(self.universe, self.indices[key])
+
+    @property
+    def n_atoms(self) -> int:
+        return len(self.indices)
+
+    @property
+    def ids(self) -> np.ndarray:
+        return self.universe._ids[self.indices]
+
+    @property
+    def types(self) -> np.ndarray | None:
+        types = self.universe._types
+        return None if types is None else types[self.indices]
+
+    @property
+    def resids(self) -> np.ndarray | None:
+        return self._topology("_resids")
+
+    @property
+    def charges(self) -> np.ndarray | None:
+        return self._topology("_charges")
+
+    @property
+    def masses(self) -> np.ndarray | None:
+        return self._topology("_masses")
+
+    @property
+    def bonds(self) -> TopologyGroup | None:
+        "Bonds touching this group, as in MDAnalysis"
+        return self._touching("bonds")
+
+    @property
+    def angles(self) -> TopologyGroup | None:
+        return self._touching("angles")
+
+    @property
+    def dihedrals(self) -> TopologyGroup | None:
+        return self._touching("dihedrals")
+
+    @property
+    def impropers(self) -> TopologyGroup | None:
+        return self._touching("impropers")
+
+    def _topology(self, name: str) -> np.ndarray | None:
+        values = getattr(self.universe, name)
+        return None if values is None else values[self.indices]
+
+    def _touching(self, name: str) -> TopologyGroup | None:
+        group = self.universe._connections.get(name)
+        if group is None:
+            return None
+        mask = np.isin(group.indices, self.indices).any(axis=1) if len(group) else \
+            np.zeros(0, dtype=bool)
+        return TopologyGroup(group.indices[mask], group.types[mask])
+
+    @property
+    def elements(self) -> np.ndarray | None:
+        elements = self.universe._elements
+        return None if elements is None else elements[self.indices]
+
+    @property
+    def positions(self) -> np.ndarray | None:
+        return self._current("positions")
+
+    @property
+    def velocities(self) -> np.ndarray | None:
+        return self._current("velocities")
+
+    @property
+    def forces(self) -> np.ndarray | None:
+        return self._current("forces")
+
+    def select_atoms(self, selection: str) -> "AtomGroup":
+        """
+        One keyword and its values, ranges inclusive:
+        "all", "type 1 2", "id 1 5 10:20" (or 10-20), "index 0:99", "bynum 1:100"
+        """
+
+        keyword, *values = selection.split() or [""]
+        if keyword == "all":
+            return AtomGroup(self.universe, self.indices.copy())
+
+        if keyword not in ("type", "id", "index", "bynum"):
+            raise ValueError(f"unknown selection keyword {keyword!r}; "
+                             f"use all, type, id, index or bynum")
+        if not values:
+            raise ValueError(f"{keyword!r} selection needs at least one value")
+        # else "type 2 and id 5" reads "and", "id" and "5" as types
+        joined = [value for value in values if value in ("and", "or", "not")]
+        if joined:
+            raise ValueError(f"{joined[0]!r} is not supported: select each part on its own "
+                             f"and combine the groups' ids")
+
+        if keyword == "type":
+            if self.types is None:
+                raise ValueError("this dump has no type column")
+            mask = np.isin(self.types, values)
+        else:
+            numbers = {'id': self.ids, 'index': self.indices, 'bynum': self.indices + 1}
+            mask = selection_mask(numbers[keyword], values, keyword)
+
+        return AtomGroup(self.universe, self.indices[mask])
+
+    def _current(self, name: str) -> np.ndarray | None:
+        values = getattr(self.universe.trajectory.ts, name)
+        return None if values is None else values[self.indices]
+
+class TopologyGroup:
+    "Bonds, angles, dihedrals or impropers: .indices into the atoms, and .types."
+    def __init__(self, indices: np.ndarray, types: np.ndarray):
+        self.indices = indices
+        self.types = types
+
+    def __repr__(self):
+        return f"<TopologyGroup containing {len(self)} entries>"
+
+    def __len__(self):
+        return len(self.indices)
+
+class DataReader:
+    "A data file's one frame, as a trajectory."
+    def __init__(self, filename: str, data: dict, dt: float, unwrap_images: bool):
+        self.filename = filename
+        self.filenames = [filename]
+        self.n_frames = 1
+        self.n_atoms = len(data['ids'])
+        self.truncated_frames = 0
+
+        (xlo, xhi, xy), (ylo, yhi, xz), (zlo, zhi, yz) = data['box']
+        origin = np.array([xlo, ylo, zlo])
+        vectors = np.array([[xhi - xlo, 0.0, 0.0], [xy, yhi - ylo, 0.0], [xz, yz, zhi - zlo]])
+
+        positions = data['positions']
+        if unwrap_images:
+            if data['images'] is None:
+                raise ValueError("Trajectory must have image flag in order to unwrap.")
+            positions = real_positions_in(positions, data['images'].astype(np.float64), False,
+                                          origin, vectors)
+
+        self.ts = Timestep(dt)
+        self.ts.frame = 0
+        self.ts.n_atoms = self.n_atoms
+        self.ts.positions = positions
+        self.ts.velocities = data['velocities']
+        self.ts.dimensions = vector_dimensions(vectors)
+        self.ts.data = {'step': 0, 'time': 0.0}
+
+    def __repr__(self):
+        return f"<DataReader {self.filename!r} with 1 frame of {self.n_atoms} atoms>"
+
+    @property
+    def dt(self) -> float:
+        return self.ts.dt
+
+    def __len__(self):
+        return 1
+
+    def __iter__(self):
+        yield self.ts
+
+    def __getitem__(self, key):
+        if isinstance(key, (int, np.integer)):
+            if key not in (0, -1):
+                raise IndexError(f"frame {key} out of range for 1 frame")
+            return self.ts
+        frames = range(1)[key] if isinstance(key, slice) else list(key)
+        return iter([self[k] for k in frames])
+
+    @property
+    def frame(self) -> int:
+        return 0
+
+    def next(self) -> Timestep:
+        raise StopIteration
+
+    def rewind(self) -> Timestep:
+        return self.ts
+
+    def close(self) -> None:
+        pass
+
+    def timeseries(self, atomgroup: "AtomGroup | None" = None, start: int | None = None,
+                   stop: int | None = None, step: int | None = None, order: str = "fac",
+                   out: np.ndarray | None = None, threads: int | None = None) -> np.ndarray:
+        indices = range(*slice(start, stop, step).indices(1))
+        atoms = slice(None) if atomgroup is None else atomgroup.indices
+        frames = np.stack([self.ts.positions[atoms] for _ in indices]) if len(indices) else \
+            np.empty((0, self.n_atoms if atomgroup is None else len(atomgroup), 3))
+        result = np.transpose(frames, ["fac".index(axis) for axis in order])
+        if out is None:
+            return np.ascontiguousarray(result)
+        out[:] = result
+        return out
+
+DATA_ATOMS_LINE = re.compile(rb"^\s*\d+\s+atoms\s*(#.*)?$")
+
+def is_data_file(path) -> bool:
+    "No ITEM: at the start, and an N atoms header line"
+    if isinstance(path, (list, tuple)):
+        return False
+    path = os.fspath(path)
+    if is_pattern(path) or not os.path.isfile(path):
+        return False
+    with open(path, "rb") as f:
+        if f.readline().startswith(b"ITEM:"):
+            return False
+        for _ in range(100):
+            line = f.readline()
+            if not line:
+                break
+            if DATA_ATOMS_LINE.match(line):
+                return True
+    return False
+
+class Universe:
+    """
+    LAMMPS output opened MDAnalysis style: a topology, then coordinates.
+
+        Universe("run.lammpstrj")
+        Universe("system.data", "run.lammpstrj")
+        Universe("system.data", "a.lammpstrj", "b.lammpstrj")
+        Universe("system.data")
+        Universe("dump.*.lammpstrj")        * timestep, % processor; or a list
+
+    Positions are shifted so the box starts at 0, as in MDAnalysis; absolute_coordinates=True
+    keeps LAMMPS's own. atom_style takes a style name ("full") or MDAnalysis's fields.
+    """
+
+    def __init__(self, *files, additional_columns: list[str] | bool | None = None,
+                 dt: float = 1.0, lammps_coordinate_convention: str = "auto",
+                 unwrap_images: bool = False, cache_index: bool = True,
+                 absolute_coordinates: bool = False,
+                 atom_style: str | None = None, topology_format: str | None = None,
+                 format: str | None = None):
+        if not files:
+            raise TypeError("Universe needs a topology or dump file")
+        if topology_format not in (None, "DATA", "LAMMPSDUMP"):
+            raise ValueError(f"topology_format must be 'DATA' or 'LAMMPSDUMP', not "
+                             f"{topology_format!r}")
+        if format not in (None, "LAMMPSDUMP"):
+            raise ValueError(f"lammpsx reads LAMMPS dumps only, not format {format!r}")
+
+        topology, coordinates = files[0], list(files[1:])
+        if len(coordinates) == 1:
+            coordinates = coordinates[0]
+        options = {'additional_columns': additional_columns, 'dt': dt,
+                   'lammps_coordinate_convention': lammps_coordinate_convention,
+                   'unwrap_images': unwrap_images, 'cache_index': cache_index,
+                   'absolute_coordinates': absolute_coordinates}
+        is_data = topology_format == "DATA" or (topology_format is None and is_data_file(topology))
+
+        self.filename = os.fspath(topology) if not isinstance(topology, (list, tuple)) \
+            else os.fspath(topology[0])
+        self._resids = self._charges = self._masses = self._elements = None
+        self._connections = {}
+
+        if is_data:
+            data = read_data(self.filename, atom_style)
+            self._ids, self._types = data['ids'], data['types']
+            self._resids, self._charges, self._masses = data['resids'], data['charges'], \
+                data['masses']
+            self._connections = {name: TopologyGroup(*data[name])
+                                 for name in ("bonds", "angles", "dihedrals", "impropers")}
+            if coordinates:
+                self.trajectory = DumpReader(coordinates, **options)
+            else:
+                self.trajectory = DataReader(self.filename, data, dt, unwrap_images)
+        else:
+            self.trajectory = DumpReader(coordinates or topology, **options)
+            source = self.trajectory
+            if coordinates:
+                source = DumpReader(topology, cache_index=cache_index)
+            self._ids, self._types, self._elements = dump_topology(source)
+            if source is not self.trajectory:
+                source.close()
+
+        if coordinates and isinstance(self.trajectory, DumpReader):
+            ids, _, elements = dump_topology(self.trajectory)
+            if not np.array_equal(ids, self._ids):
+                raise ValueError(f"the topology has {len(self._ids)} atoms and the first frame of "
+                                 f"the trajectory {len(ids)}, or other ids: they must be the "
+                                 f"same atoms")
+            if self._elements is None:
+                self._elements = elements
+
+        self._every_index = np.arange(len(self._ids))
+
+    def __repr__(self):
+        return f"<Universe with {self.atoms.n_atoms} atoms>"
+
+    @property
+    def atoms(self) -> AtomGroup:
+        "A new group each time: keeping one would make a cycle that holds the file mapped"
+        return AtomGroup(self, self._every_index)
+
+    def select_atoms(self, selection: str) -> AtomGroup:
+        return self.atoms.select_atoms(selection)
+
+    @property
+    def bonds(self) -> TopologyGroup | None:
+        return self._connections.get("bonds")
+
+    @property
+    def angles(self) -> TopologyGroup | None:
+        return self._connections.get("angles")
+
+    @property
+    def dihedrals(self) -> TopologyGroup | None:
+        return self._connections.get("dihedrals")
+
+    @property
+    def impropers(self) -> TopologyGroup | None:
+        return self._connections.get("impropers")
+
+def dump_topology(reader: DumpReader) -> tuple:
+    "ids, types and elements of the first frame, sorted by id; no id column numbers 1, 2, ..."
+    columns = reader.columns(0)
+    ids = np.arange(1, reader._frame_info(0)[1] + 1, dtype=np.int64)
+    if "id" in columns:
+        ids = reader.read_columns(0, ["id"], dtype=np.int64)[:, 0]
+    types = reader.read_text(0, "type") if "type" in columns else None
+    elements = reader.read_text(0, "element") if "element" in columns else None
+    return ids, types, elements

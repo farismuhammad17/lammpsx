@@ -1,0 +1,23 @@
+# SSE2 and NEON, gcc and clang: each pair builds the SIMD code differently
+name: fuzz
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  fuzz:
+    name: fuzz on ${{ matrix.cpu }} with ${{ matrix.cc }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cpu: x86-64, os: ubuntu-latest, cc: gcc }
+          - { cpu: x86-64, os: ubuntu-latest, cc: clang }
+          - { cpu: arm64, os: ubuntu-24.04-arm, cc: gcc }
+          - { cpu: arm64, os: ubuntu-24.04-arm, cc: clang }
+    steps:
+      - uses: actions/checkout@v7
+      - run: ${{ matrix.cc }} --version
+      - run: make fuzz CC=${{ matrix.cc }}

@@ -1,0 +1,186 @@
+/*
+The SIMD row scanner against the scalar one: same rows, tokens and skip_lines results.
+Each buffer ends right before an unreadable page, so any overread crashes.
+
+    tests/fuzz_scan [count]
+*/
+
+#define _GNU_SOURCE
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "../src/scan.h"
+
+#define MAX_LEN         1024
+#define MAX_REPORTS     20
+#define MAX_CAP         16
+
+static uint64_t rng_state = 0x2545F4914F6CDD1DULL;
+static int64_t  n_failed  = 0;
+
+static uint64_t next_random(void) {
+    rng_state ^= rng_state >> 12;
+    rng_state ^= rng_state << 25;
+    rng_state ^= rng_state >> 27;
+    return rng_state * 0x2545F4914F6CDD1DULL;
+}
+
+static int below(int n) {
+    return (int) (next_random() % (uint64_t) n);
+}
+
+static void report(const char* what, const char* buf, size_t len, int64_t row) {
+    n_failed++;
+    if (n_failed > MAX_REPORTS) return;
+
+    printf("MISMATCH %s, row %lld of a %zu byte buffer:", what, (long long) row, len);
+    for (size_t k = 0; k < len && k < 160; k++) printf(" %02x", (unsigned char) buf[k]);
+    printf("\n");
+}
+
+static char random_byte(int style) {
+    static const char dump_bytes[] = "0123456789.-+eE    \t\n";
+    static const char edge_bytes[] = {' ', '\t', '\r', '\n', '\v', '\f', '\0', 'x', (char) 0x80,
+                                      (char) 0xff, (char) 0x20, (char) 0x0a, (char) 0x09};
+
+    switch (style) {
+        case 0 : return dump_bytes[below((int) sizeof(dump_bytes) - 1)];
+        case 1 : return edge_bytes[below((int) sizeof(edge_bytes))];
+        default: return (char) below(256);
+    }
+}
+
+/* Dump-like rows: numbers, runs of spaces, CRLF, blank lines */
+static void dump_like(char* buf, size_t len) {
+    size_t k = 0;
+    while (k < len) {
+        int kind = below(10);
+        if (kind < 6) {
+            int digits = 1 + below(12);
+            for (int d = 0; d < digits && k < len; d++) buf[k++] = (char) ('0' + below(10));
+        } else if (kind < 8) {
+            int spaces = 1 + below(3);
+            for (int d = 0; d < spaces && k < len; d++) buf[k++] = below(8) ? ' ' : '\t';
+        } else if (kind == 8) {
+            if (below(3) == 0 && k < len) buf[k++] = '\r';
+            if (k < len) buf[k++] = '\n';
+        } else {
+            buf[k++] = below(2) ? '.' : '-';
+        }
+    }
+}
+
+static void check_buffer(const char* p, size_t len) {
+    int64_t rows = 0;
+    for (size_t k = 0; k < len; k++) rows += (p[k] == '\n');
+    if (len > 0 && p[len - 1] != '\n') rows++;
+
+    scanner_t scalar, simd;
+    scanner_init(&scalar, p, p + len);
+    scanner_init(&simd, p, p + len);
+    scalar.simd = 0;
+    simd.simd   = 1;
+
+    const char* starts_a[MAX_CAP];
+    const char* ends_a[MAX_CAP];
+    const char* starts_b[MAX_CAP];
+    const char* ends_b[MAX_CAP];
+
+    for (int64_t r = 0; r < rows; r++) {
+        int cap = below(MAX_CAP + 1);
+        int a = scan_row_scalar(&scalar, starts_a, ends_a, cap);
+        int b = scan_row_simd(&simd, starts_b, ends_b, cap);
+
+        if (a != b) {
+            report("token count", p, len, r);
+            return;
+        }
+        for (int t = 0; t < a && t < cap; t++) {
+            if (starts_a[t] != starts_b[t] || ends_a[t] != ends_b[t]) {
+                report("token position", p, len, r);
+                return;
+            }
+        }
+    }
+}
+
+static void check_skip(const char* p, size_t len) {
+    int64_t lines = 0;
+    for (size_t k = 0; k < len; k++) lines += (p[k] == '\n');
+
+    for (int64_t n = 0; n <= lines + 2; n += 1 + (lines > 40 ? below(4) : 0)) {
+        int64_t found_a, found_b;
+        const char* a = skip_lines_scalar(p, p + len, n, &found_a);
+        const char* b = skip_lines_simd(p, p + len, n, &found_b);
+        if (a != b || found_a != found_b) {
+            report("skip_lines", p, len, n);
+            return;
+        }
+    }
+}
+
+static void check_classify(const char* p) {
+    uint64_t sep_a, newline_a, sep_b, newline_b;
+    classify_scalar(p, &sep_a, &newline_a);
+    classify(p, &sep_b, &newline_b);
+
+    if (sep_a != sep_b || newline_a != newline_b) report("classify", p, BLOCK, 0);
+}
+
+int main(int argc, char** argv) {
+    int64_t count = argc > 1 ? atoll(argv[1]) : 2000000;
+
+    if (!LX_HAVE_SIMD) {
+        printf("no SIMD scanner in this build, nothing to compare\n");
+        return 0;
+    }
+
+    // Followed by a page that faults on any access
+    long page = sysconf(_SC_PAGESIZE);
+    size_t area = ((MAX_LEN + BLOCK) / (size_t) page + 1) * (size_t) page;
+    char* map = mmap(NULL, area + (size_t) page, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map == MAP_FAILED || mprotect(map + area, (size_t) page, PROT_NONE) != 0) {
+        printf("cannot set up the guard page\n");
+        return 1;
+    }
+    char* guard = map + area;
+
+    static const size_t edge_lengths[] = {0, 1, 2, 31, 32, 33, 63, 64, 65, 127, 128, 129, 191,
+                                          192, 193, 255, 256, 257};
+
+    int n_edges = (int) (sizeof(edge_lengths) / sizeof(edge_lengths[0]));
+
+    for (int64_t i = 0; i < count; i++) {
+        size_t len = below(4) == 0 ? edge_lengths[below(n_edges)] : (size_t) below(MAX_LEN + 1);
+
+        char* p = guard - len - (below(2) ? 0 : (size_t) below(BLOCK));
+        for (char* q = p + len; q < guard; q++) *q = random_byte(0);
+
+        int style = below(4);
+        if (style == 3) {
+            dump_like(p, len);
+        } else {
+            for (size_t k = 0; k < len; k++) p[k] = random_byte(style);
+        }
+        if (len > 0 && below(2)) p[len - 1] = '\n';
+
+        check_buffer(p, len);
+        check_skip(p, len);
+
+        if (i % 4 == 0) {
+            char block[BLOCK];
+            int style2 = below(3);
+            for (int k = 0; k < BLOCK; k++) block[k] = random_byte(style2);
+            check_classify(block);
+        }
+    }
+
+    printf("%lld buffers checked, %lld mismatches\n", (long long) count, (long long) n_failed);
+    munmap(map, area + (size_t) page);
+    return n_failed ? 1 : 0;
+}

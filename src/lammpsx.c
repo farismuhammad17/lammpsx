@@ -1,0 +1,1000 @@
+#define _GNU_SOURCE
+
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <time.h>
+
+#include "parse.h"
+#include "platform.h"
+#include "scan.h"
+
+#include "lammpsx.h"
+
+#define INDEX_MAGIC     "LXINDEX1"
+#define INDEX_MIN_AGE   2       // Seconds unchanged before an index is saved
+
+typedef struct {
+    int64_t offset;         // First byte of the frame
+    int64_t atoms_offset;   // First byte of the atom rows
+    int64_t atoms_line;     // From 1
+    int64_t end;            // One past the last atom row
+    int64_t timestep;
+    int64_t n_atoms;
+    int64_t cols_offset;    // After "ITEM: ATOMS"
+    int64_t cols_len;
+    double  box[9];         // (lo, hi, tilt) for x, y, z
+    int     triclinic;
+} lx_frame_t;
+
+struct lx_file {
+    const char* data;
+    int64_t     size;
+    lx_frame_t* frames;
+    int64_t     n_frames;
+    int64_t     capacity;
+    int64_t     n_truncated;
+    int64_t     error_line;
+    int64_t     page_size;
+};
+
+typedef struct {
+    int64_t id;
+    int64_t row;
+} id_row_t;
+
+typedef struct {
+    char    magic[8];
+    int64_t frame_size;     // So another build's layout is never trusted
+    int64_t size;           // Of the dump
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+    int64_t n_frames;
+    int64_t n_truncated;
+} index_header_t;
+
+static const char* errors[] = {
+    "ok",
+    "cannot open file",
+    "cannot map file",
+    "out of memory",
+    "malformed dump header",
+    "frame index out of range",
+    "output array too small for this frame",
+    "atom row has wrong number of values or an unparsable number",
+    "atom id is invalid or repeated",
+    "invalid or duplicate column index",
+    "a selected atom id is not in this frame",
+    "a text value is longer than the space given for it",
+};
+
+__attribute__((constructor)) static void init_simd(void) {
+    const char* value = getenv("LAMMPSX_SIMD");
+    if (value && strcmp(value, "0") == 0) simd_enabled = 0;
+}
+
+/* Turns the SIMD scanner on (1) or off (0), -1 to ask; both give the same result */
+int lx_simd(int enable) {
+    if (enable >= 0) simd_enabled = enable && LX_HAVE_SIMD;
+    return simd_enabled;
+}
+
+const char* lx_strerror(int err) {
+    if (err < 0 || err > LX_EMISSING) return "unknown error";
+    return errors[err];
+}
+
+static int starts_with(const char* p, const char* eol, const char* s) {
+    size_t n = strlen(s);
+    return (size_t) (eol - p) >= n && memcmp(p, s, n) == 0;
+}
+
+static int line_has(const char* p, const char* eol, const char* s) {
+    size_t n = strlen(s);
+    for (const char* q = p; q + n <= eol; q++) {
+        if (memcmp(q, s, n) == 0) return 1;
+    }
+    return 0;
+}
+
+static int line_i64(const char* p, const char* eol, int64_t* value) {
+    const char* token_end;
+    const char* token = next_token(p, eol, &token_end);
+    return token && parse_i64(token, token_end, value);
+}
+
+static int push_frame(lx_file* file, const lx_frame_t* frame) {
+    if (file->n_frames == file->capacity) {
+        int64_t capacity = file->capacity ? file->capacity * 2 : 64;
+        lx_frame_t* frames = realloc(file->frames, (size_t) capacity * sizeof(*frames));
+        if (!frames) return LX_ENOMEM;
+
+        file->frames   = frames;
+        file->capacity = capacity;
+    }
+    file->frames[file->n_frames++] = *frame;
+    return LX_OK;
+}
+
+/* Drops the frame's pages from this process; they stay in the page cache */
+static void release_range(const lx_file* file, int64_t start, int64_t end) {
+    int64_t page = file->page_size;
+    int64_t lo = (start + page - 1) / page * page;
+    int64_t hi = (end == file->size) ? end : end / page * page;
+    if (hi > lo) drop_pages(file->data + lo, hi - lo);
+}
+
+/* Maps a frame's pages in one call instead of one fault at a time */
+static void map_range(const lx_file* file, int64_t start, int64_t end) {
+    int64_t page = file->page_size;
+    int64_t lo = start / page * page;
+    if (end > lo) fetch_pages(file->data + lo, end - lo);
+}
+
+/*
+One pass that records where every frame starts, its header values and where its rows end.
+Atom rows are stepped over, not parsed. A frame cut off by the end of the file is dropped.
+*/
+static int build_index(lx_file* file) {
+    const char* p   = file->data;
+    const char* end = file->data + file->size;
+    int64_t line     = 0;
+    int64_t released = 0;
+
+    while (p < end) {
+        const char* eol = line_end(p, end);
+        const char* unused;
+        if (!next_token(p, eol, &unused)) {
+            p = eol + 1;
+            line++;
+            continue;
+        }
+
+        lx_frame_t frame;
+        memset(&frame, 0, sizeof(frame));
+        frame.offset = p - file->data;
+        int got_timestep = 0, got_n_atoms = 0, got_box = 0, truncated = 0;
+
+        while (1) {
+            if (p >= end) {
+                truncated = 1;
+                break;
+            }
+            eol = line_end(p, end);
+            line++;
+            if (!starts_with(p, eol, "ITEM:")) {
+                file->error_line = line;
+                return LX_EFORMAT;
+            }
+
+            const char* key = p + 5;
+            while (key < eol && is_ws(*key)) key++;
+
+            const char* value = eol + 1;
+            if (value > end) {
+                truncated = 1;
+                break;
+            }
+
+            if (starts_with(key, eol, "ATOMS")) {
+                frame.cols_offset  = (key + 5) - file->data;
+                frame.cols_len     = eol - (key + 5);
+                frame.atoms_offset = value - file->data;
+                frame.atoms_line   = line + 1;
+                p = value;
+                break;
+            }
+
+            if (starts_with(key, eol, "BOX BOUNDS")) {
+                frame.triclinic = line_has(key, eol, "xy");
+                const char* q = value;
+
+                for (int k = 0; k < 3; k++) {
+                    if (q >= end) {
+                        truncated = 1;
+                        break;
+                    }
+                    const char* q_eol = line_end(q, end);
+                    line++;
+
+                    const char* token = q;
+                    const char* token_end;
+                    int n_values = frame.triclinic ? 3 : 2;
+                    for (int m = 0; m < n_values; m++) {
+                        token = next_token(token, q_eol, &token_end);
+                        if (!token || !parse_f64(token, token_end, &frame.box[k * 3 + m])) {
+                            file->error_line = line;
+                            return LX_EFORMAT;
+                        }
+                        token = token_end;
+                    }
+                    q = q_eol + 1;
+                }
+                if (truncated) break;
+
+                got_box = 1;
+                p = q;
+                continue;
+            }
+
+            if (value >= end) {
+                truncated = 1;
+                break;
+            }
+            const char* value_eol = line_end(value, end);
+            line++;
+
+            if (starts_with(key, eol, "TIMESTEP")) {
+                if (!line_i64(value, value_eol, &frame.timestep)) {
+                    file->error_line = line;
+                    return LX_EFORMAT;
+                }
+                got_timestep = 1;
+            } else if (starts_with(key, eol, "NUMBER OF ATOMS")) {
+                if (!line_i64(value, value_eol, &frame.n_atoms) || frame.n_atoms < 0) {
+                    file->error_line = line;
+                    return LX_EFORMAT;
+                }
+                got_n_atoms = 1;
+            }
+            p = value_eol + 1;
+        }
+
+        if (truncated) {
+            file->n_truncated++;
+            break;
+        }
+        if (!got_timestep || !got_n_atoms || !got_box) {
+            file->error_line = line;
+            return LX_EFORMAT;
+        }
+
+        // The last row of the file may have no newline
+        int64_t found;
+        const char* rows_end = skip_lines(p, end, frame.n_atoms, &found);
+        if (found == frame.n_atoms) {
+            p = rows_end;
+        } else if (found == frame.n_atoms - 1 && rows_end < end) {
+            p = end;
+        } else {
+            truncated = 1;
+        }
+        line += frame.n_atoms;
+
+        if (truncated) {
+            file->n_truncated++;
+            break;
+        }
+
+        frame.end = p - file->data;
+        int err = push_frame(file, &frame);
+        if (err) return err;
+
+        release_range(file, released, frame.end);
+        released = frame.end / file->page_size * file->page_size;
+    }
+
+    release_range(file, released, file->size);
+    return LX_OK;
+}
+
+static int frames_fit(const lx_file* file, const lx_frame_t* frames, int64_t n) {
+    int64_t previous_end = 0;
+    for (int64_t k = 0; k < n; k++) {
+        const lx_frame_t* f = &frames[k];
+        if (f->offset < previous_end || f->atoms_offset <= f->offset) return 0;
+        if (f->end < f->atoms_offset || f->end > file->size || f->n_atoms < 0) return 0;
+        if (f->cols_offset < f->offset || f->cols_len < 0) return 0;
+        if (f->cols_offset + f->cols_len >= f->atoms_offset) return 0;
+        previous_end = f->end;
+    }
+
+    const char* data = file->data;
+    const char* end  = data + file->size;
+    if (n > 0 && !starts_with(data + frames[0].offset, end, "ITEM: TIMESTEP")) return 0;
+    if (n > 0 && !starts_with(data + frames[n - 1].offset, end, "ITEM: TIMESTEP")) return 0;
+    return 1;
+}
+
+/* Loads a saved index if its dump has the same size and modification time */
+static int load_index(lx_file* file, const char* index_path, const file_stamp_t* stamp) {
+    FILE* f = open_stream(index_path, "rb");
+    if (!f) return 0;
+
+    index_header_t header;
+    int ok = fread(&header, sizeof(header), 1, f) == 1
+          && memcmp(header.magic, INDEX_MAGIC, sizeof(header.magic)) == 0
+          && header.frame_size == (int64_t) sizeof(lx_frame_t)
+          && header.size == file->size
+          && header.mtime_sec == stamp->mtime_sec
+          && header.mtime_nsec == stamp->mtime_nsec
+          && header.n_frames > 0 && header.n_frames <= file->size
+          && header.n_truncated >= 0;
+
+    lx_frame_t* frames = NULL;
+    if (ok) {
+        size_t n = (size_t) header.n_frames;
+        frames = malloc(n * sizeof(*frames));
+        ok = frames && fread(frames, sizeof(*frames), n, f) == n && fgetc(f) == EOF;
+    }
+    fclose(f);
+
+    if (!ok || !frames_fit(file, frames, header.n_frames)) {
+        free(frames);
+        return 0;
+    }
+
+    file->frames      = frames;
+    file->n_frames    = header.n_frames;
+    file->capacity    = header.n_frames;
+    file->n_truncated = header.n_truncated;
+    return 1;
+}
+
+/*
+Saves the index, best effort. Not for a dump changed in the last INDEX_MIN_AGE seconds,
+whose next change could keep the same modification time. Renamed into place.
+*/
+static void save_index(const lx_file* file, const char* index_path, const file_stamp_t* stamp) {
+    if (file->n_frames == 0 || (int64_t) time(NULL) - stamp->mtime_sec < INDEX_MIN_AGE) return;
+
+    size_t n = strlen(index_path) + 32;
+    char* tmp_path = malloc(n);
+    if (!tmp_path) return;
+    snprintf(tmp_path, n, "%s.%ld.tmp", index_path, process_id());
+
+    index_header_t header;
+    memset(&header, 0, sizeof(header));
+    memcpy(header.magic, INDEX_MAGIC, sizeof(header.magic));
+    header.frame_size  = sizeof(lx_frame_t);
+    header.size        = file->size;
+    header.mtime_sec   = stamp->mtime_sec;
+    header.mtime_nsec  = stamp->mtime_nsec;
+    header.n_frames    = file->n_frames;
+    header.n_truncated = file->n_truncated;
+
+    FILE* f = open_stream(tmp_path, "wb");
+    if (f) {
+        size_t frames = (size_t) file->n_frames;
+        int ok = fwrite(&header, sizeof(header), 1, f) == 1
+              && fwrite(file->frames, sizeof(lx_frame_t), frames, f) == frames;
+        ok = (fclose(f) == 0) && ok;
+        if (ok) replace_file(tmp_path, index_path);
+        else remove_file(tmp_path);
+    }
+    free(tmp_path);
+}
+
+lx_file* lx_open(const char* path, int* err) {
+    return lx_open_cached(path, NULL, err);
+}
+
+/* lx_open, reusing or saving the index at index_path (NULL for none) */
+lx_file* lx_open_cached(const char* path, const char* index_path, int* err) {
+    *err = LX_OK;
+
+    lx_file* file = calloc(1, sizeof(*file));
+    if (!file) {
+        *err = LX_ENOMEM;
+        return NULL;
+    }
+
+    file_stamp_t stamp = {0, 0, 0};
+    int e = LX_OK;
+    file->data      = map_file(path, &stamp, &e);
+    file->size      = stamp.size;
+    file->page_size = page_size();
+    if (e) {
+        *err = e;
+        free(file);
+        return NULL;
+    }
+
+    if (file->size > 0) {
+        if (index_path && load_index(file, index_path, &stamp)) return file;
+
+        e = build_index(file);
+        if (e) {
+            *err = e;
+            lx_close(file);
+            return NULL;
+        }
+        if (index_path) save_index(file, index_path, &stamp);
+    }
+    return file;
+}
+
+void lx_close(lx_file* file) {
+    if (!file) return;
+    if (file->data) unmap_file(file->data, file->size);
+    free(file->frames);
+    free(file);
+}
+
+int64_t lx_nframes(const lx_file* file) {
+    return file->n_frames;
+}
+
+int64_t lx_ntruncated(const lx_file* file) {
+    return file->n_truncated;
+}
+
+int64_t lx_error_line(const lx_file* file) {
+    return file ? file->error_line : 0;
+}
+
+int lx_frame_info(const lx_file* file, int64_t i, int64_t* timestep, int64_t* n_atoms,
+                  double* box, int* triclinic) {
+    if (i < 0 || i >= file->n_frames) return LX_ERANGE;
+
+    const lx_frame_t* frame = &file->frames[i];
+    *timestep  = frame->timestep;
+    *n_atoms   = frame->n_atoms;
+    *triclinic = frame->triclinic;
+    memcpy(box, frame->box, sizeof(frame->box));
+    return LX_OK;
+}
+
+/* Returns the length, or the size buf needs */
+int64_t lx_frame_columns(const lx_file* file, int64_t i, char* buf, int64_t cap) {
+    if (i < 0 || i >= file->n_frames) return -LX_ERANGE;
+
+    const lx_frame_t* frame = &file->frames[i];
+    const char* p = file->data + frame->cols_offset;
+    const char* e = p + frame->cols_len;
+    while (p < e && is_ws(*p)) p++;
+    while (e > p && is_ws(e[-1])) e--;
+
+    int64_t n = e - p;
+    if (cap < n + 1) return n + 1;
+
+    memcpy(buf, p, (size_t) n);
+    buf[n] = 0;
+    return n;
+}
+
+static int count_columns(const lx_frame_t* frame, const char* data, int* id_col) {
+    const char* p = data + frame->cols_offset;
+    const char* e = p + frame->cols_len;
+    const char* token_end;
+    int n = 0;
+
+    *id_col = -1;
+    while ((p = next_token(p, e, &token_end))) {
+        if (token_end - p == 2 && p[0] == 'i' && p[1] == 'd') *id_col = n;
+        n++;
+        p = token_end;
+    }
+    return n;
+}
+
+/* File column -> output column, -1 when not wanted */
+static int32_t* map_columns(const int32_t* cols, int32_t n_cols, int total, int* err) {
+    if (n_cols < 0) {
+        *err = LX_ECOLUMN;
+        return NULL;
+    }
+
+    int32_t* wanted = malloc((size_t) (total > 0 ? total : 1) * sizeof(*wanted));
+    if (!wanted) {
+        *err = LX_ENOMEM;
+        return NULL;
+    }
+
+    for (int j = 0; j < total; j++) wanted[j] = -1;
+    for (int32_t k = 0; k < n_cols; k++) {
+        if (cols[k] < 0 || cols[k] >= total || wanted[cols[k]] != -1) {
+            free(wanted);
+            *err = LX_ECOLUMN;
+            return NULL;
+        }
+        wanted[cols[k]] = k;
+    }
+    return wanted;
+}
+
+static int cmp_id_row(const void* a, const void* b) {
+    const id_row_t* x = a;
+    const id_row_t* y = b;
+    if (x->id != y->id) return x->id < y->id ? -1 : 1;
+    return x->row < y->row ? -1 : (x->row > y->row);
+}
+
+/* Sorts rows by id: placed directly when ids are dense and unique, else stable qsort */
+static int sort_rows(void* out, int64_t n, int32_t n_cols, const int64_t* ids) {
+    if (n <= 1 || n_cols == 0) return LX_OK;
+
+    int64_t lo = ids[0], hi = ids[0];
+    for (int64_t r = 1; r < n; r++) {
+        if (ids[r] < lo) lo = ids[r];
+        if (ids[r] > hi) hi = ids[r];
+    }
+
+    size_t row_bytes = (size_t) n_cols * sizeof(int64_t);
+    int64_t* order = malloc((size_t) n * sizeof(*order));
+    char*    tmp   = malloc((size_t) n * row_bytes);
+    if (!order || !tmp) {
+        free(order);
+        free(tmp);
+        return LX_ENOMEM;
+    }
+
+    int dense = (hi - lo + 1 == n);
+    if (dense) {
+        for (int64_t s = 0; s < n; s++) order[s] = -1;
+        for (int64_t r = 0; r < n; r++) {
+            int64_t s = ids[r] - lo;
+            if (order[s] != -1) {
+                dense = 0;
+                break;
+            }
+            order[s] = r;
+        }
+    }
+    if (!dense) {
+        id_row_t* pairs = malloc((size_t) n * sizeof(*pairs));
+        if (!pairs) {
+            free(order);
+            free(tmp);
+            return LX_ENOMEM;
+        }
+        for (int64_t r = 0; r < n; r++) {
+            pairs[r].id  = ids[r];
+            pairs[r].row = r;
+        }
+        qsort(pairs, (size_t) n, sizeof(*pairs), cmp_id_row);
+        for (int64_t s = 0; s < n; s++) order[s] = pairs[s].row;
+        free(pairs);
+    }
+
+    char* rows = out;
+    for (int64_t s = 0; s < n; s++) memcpy(tmp + s * row_bytes, rows + order[s] * row_bytes, row_bytes);
+    memcpy(out, tmp, (size_t) n * row_bytes);
+
+    free(order);
+    free(tmp);
+    return LX_OK;
+}
+
+typedef struct {
+    double lo[3];
+    double lx, ly, lz;
+    double xy, xz, yz;
+    int    scaled;
+    int    images;
+    int    shift;
+} convert_t;
+
+static void frame_box(const lx_frame_t* frame, convert_t* c) {
+    const double* box = frame->box;
+    double xy = box[2], xz = box[5], yz = box[8];
+
+    // Clang may turn these into min/max instructions that give -0.0, which the origin shift
+    // would carry into positions; Python's min and max give +0.0
+    double low = 0.0, high = 0.0;
+    double tilts[3] = {xy, xz, xy + xz};
+    for (int k = 0; k < 3; k++) {
+        if (tilts[k] < low)  low  = tilts[k];
+        if (tilts[k] > high) high = tilts[k];
+    }
+    if (low == 0.0)  low = 0.0;
+    if (high == 0.0) high = 0.0;
+    double xlo = box[0] - low;
+    double xhi = box[1] - high;
+
+    low = yz < 0.0 ? yz : 0.0;
+    high = yz > 0.0 ? yz : 0.0;
+    if (low == 0.0)  low = 0.0;
+    if (high == 0.0) high = 0.0;
+    double ylo = box[3] - low;
+    double yhi = box[4] - high;
+
+    c->lo[0] = xlo;
+    c->lo[1] = ylo;
+    c->lo[2] = box[6];
+    c->lx = xhi - xlo;
+    c->ly = yhi - ylo;
+    c->lz = box[7] - box[6];
+    c->xy = xy;
+    c->xz = xz;
+    c->yz = yz;
+}
+
+/*
+The same terms in the same order as LAMMPS (Domain::lamda2x, Domain::unmap), each product
+its own statement so nothing is fused into a differently rounded step.
+*/
+static inline void real_position(const double* v, const convert_t* c, double* out) {
+    double x = v[0], y = v[1], z = v[2];
+
+    if (c->scaled) {
+        double t0 = c->lx * v[0];
+        double t1 = c->xy * v[1];
+        double t2 = c->xz * v[2];
+        x = t0 + t1;
+        x = x + t2;
+        x = x + c->lo[0];
+
+        t0 = c->ly * v[1];
+        t1 = c->yz * v[2];
+        y = t0 + t1;
+        y = y + c->lo[1];
+
+        t0 = c->lz * v[2];
+        z = t0 + c->lo[2];
+    }
+
+    if (c->images) {
+        double t0 = c->lx * v[3];
+        double t1 = c->xy * v[4];
+        double t2 = c->xz * v[5];
+        x = x + t0;
+        x = x + t1;
+        x = x + t2;
+
+        t0 = c->ly * v[4];
+        t1 = c->yz * v[5];
+        y = y + t0;
+        y = y + t1;
+
+        t0 = c->lz * v[5];
+        z = z + t0;
+    }
+
+    if (c->shift) {
+        x = x - c->lo[0];
+        y = y - c->lo[1];
+        z = z - c->lo[2];
+    }
+
+    out[0] = x;
+    out[1] = y;
+    out[2] = z;
+}
+
+typedef struct {
+    int32_t col;
+    int32_t slot;
+} action_t;
+
+#define ID_SLOT     (-1)
+#define GIVE_UP     (-1)
+
+/* The columns a read touches, in file order, plus the id column with with_id */
+static int plan_columns(const int32_t* wanted, int total, int id_col, int with_id,
+                        action_t* actions) {
+    int n = 0;
+    for (int j = 0; j < total; j++) {
+        if (wanted[j] >= 0) actions[n++] = (action_t) {j, wanted[j]};
+        if (with_id && j == id_col) actions[n++] = (action_t) {j, ID_SLOT};
+    }
+    return n;
+}
+
+/*
+Every action of a row runs in file order and each failure overwrites err, so a row with
+several faults gives the same error however it is read.
+
+With direct, row goes to id - 1, guessing ids 1..N; anything else gives GIVE_UP and the
+caller reads the frame again the usual way.
+*/
+static int read_rows(const lx_file* file, const lx_frame_t* frame, const action_t* actions,
+                     int n_actions, int total, int id_col, int32_t n_cols, int as_int,
+                     const convert_t* convert, int direct, void* out, int64_t* ids,
+                     int64_t* error_line) {
+    int64_t n = frame->n_atoms;
+    const char** starts = malloc((size_t) (total > 0 ? total : 1) * 2 * sizeof(*starts));
+    uint64_t* placed = direct ? calloc((size_t) (n / 64 + 1), sizeof(uint64_t)) : NULL;
+    if (!starts || (direct && !placed)) {
+        free(starts);
+        free(placed);
+        return LX_ENOMEM;
+    }
+    const char** ends = starts + (total > 0 ? total : 1);
+
+    scanner_t sc;
+    scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
+    const char* limit = file->data + frame->end;   // Numbers may read ahead up to here
+
+    int err = LX_OK;
+    for (int64_t r = 0; r < n && !err; r++) {
+        int count = scan_row(&sc, starts, ends, total);
+        int64_t at = r;
+
+        if (direct) {
+            int64_t id;
+            if (count != total || !parse_i64_at(starts[id_col], ends[id_col], limit, &id)
+                || id < 1 || id > n) {
+                err = GIVE_UP;
+                break;
+            }
+            at = id - 1;
+            uint64_t bit = 1ULL << (at & 63);
+            if (placed[at >> 6] & bit) {
+                err = GIVE_UP;
+                break;
+            }
+            placed[at >> 6] |= bit;
+        }
+
+        double parsed[6];
+        double*  row     = convert ? parsed : (double*) out + at * n_cols;
+        int64_t* int_row = (int64_t*) out + at * n_cols;
+        int seen = count < total ? count : total;
+
+        for (int a = 0; a < n_actions && actions[a].col < seen; a++) {
+            const char* token     = starts[actions[a].col];
+            const char* token_end = ends[actions[a].col];
+            int k = actions[a].slot;
+
+            if (k == ID_SLOT) {
+                if (!parse_i64_at(token, token_end, limit, &ids[r])) err = LX_EID;
+            } else {
+                int ok = as_int ? parse_i64_at(token, token_end, limit, &int_row[k])
+                                : parse_f64_at(token, token_end, limit, &row[k]);
+                if (unlikely(!ok)) err = LX_EROW;
+            }
+        }
+        if (count != total) err = LX_EROW;
+        if (!err && convert) real_position(parsed, convert, (double*) out + at * 3);
+
+        if (err && direct) err = GIVE_UP;
+        else if (err)      *error_line = frame->atoms_line + r;
+    }
+
+    free(placed);
+    free(starts);
+    return err;
+}
+
+/*
+Columns cols of frame i, sorted by id when asked and possible. error_line is a parameter,
+not a field, so threads can share a file. Sorted reads first try placing rows by id.
+*/
+static int read_frame(const lx_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
+                      int sort, void* out, int64_t capacity_rows, int64_t* error_line,
+                      int as_int, convert_t* convert) {
+    *error_line = 0;
+    if (i < 0 || i >= file->n_frames) return LX_ERANGE;
+
+    const lx_frame_t* frame = &file->frames[i];
+    int64_t n = frame->n_atoms;
+    if (capacity_rows < n) return LX_ECAPACITY;
+    if (n_cols < 0) return LX_ECOLUMN;
+
+    int id_col;
+    int total = count_columns(frame, file->data, &id_col);
+
+    int err = LX_OK;
+    int32_t* wanted = map_columns(cols, n_cols, total, &err);
+    if (!wanted) return err;
+
+    if (convert) frame_box(frame, convert);
+    int32_t out_cols = convert ? 3 : n_cols;
+
+    int by_id = sort && id_col >= 0;
+    action_t* actions = malloc((size_t) (n_cols + 1) * sizeof(*actions));
+    if (!actions) {
+        free(wanted);
+        return LX_ENOMEM;
+    }
+
+    map_range(file, frame->atoms_offset, frame->end);
+
+    err = GIVE_UP;
+    if (by_id && n_cols > 0 && n > 1) {
+        int n_actions = plan_columns(wanted, total, id_col, 0, actions);
+        err = read_rows(file, frame, actions, n_actions, total, id_col, n_cols, as_int, convert,
+                        1, out, NULL, error_line);
+    }
+
+    if (err == GIVE_UP) {
+        int64_t* ids = NULL;
+        if (by_id) ids = malloc((size_t) (n > 0 ? n : 1) * sizeof(*ids));
+
+        if (by_id && !ids) {
+            err = LX_ENOMEM;
+        } else {
+            int n_actions = plan_columns(wanted, total, id_col, by_id, actions);
+            err = read_rows(file, frame, actions, n_actions, total, id_col, n_cols, as_int,
+                            convert, 0, out, ids, error_line);
+            if (!err && ids) err = sort_rows(out, n, out_cols, ids);
+        }
+        free(ids);
+    }
+    release_range(file, frame->offset, frame->end);
+
+    free(actions);
+    free(wanted);
+    return err;
+}
+
+int lx_read(const lx_file* file, int64_t i, const int32_t* cols, int32_t n_cols, int sort,
+            double* out, int64_t capacity_rows, int64_t* error_line) {
+    return read_frame(file, i, cols, n_cols, sort, out, capacity_rows, error_line, 0, NULL);
+}
+
+int lx_read_int(const lx_file* file, int64_t i, const int32_t* cols, int32_t n_cols, int sort,
+                int64_t* out, int64_t capacity_rows, int64_t* error_line) {
+    return read_frame(file, i, cols, n_cols, sort, out, capacity_rows, error_line, 1, NULL);
+}
+
+/* Text column col, width bytes per value; LX_EWIDTH with longest set when width is short */
+int lx_read_text(const lx_file* file, int64_t i, int32_t col, int sort, char* out, int32_t width,
+                 int64_t capacity_rows, int64_t* longest, int64_t* error_line) {
+    *error_line = 0;
+    *longest = 0;
+    if (i < 0 || i >= file->n_frames) return LX_ERANGE;
+    if (width <= 0 || width % 8 != 0) return LX_EWIDTH;
+
+    const lx_frame_t* frame = &file->frames[i];
+    int64_t n = frame->n_atoms;
+    if (capacity_rows < n) return LX_ECAPACITY;
+
+    int id_col;
+    int total = count_columns(frame, file->data, &id_col);
+    if (col < 0 || col >= total) return LX_ECOLUMN;
+
+    int by_id = sort && id_col >= 0;
+    int64_t* ids = by_id ? malloc((size_t) (n > 0 ? n : 1) * sizeof(*ids)) : NULL;
+    const char** starts = malloc((size_t) (total > 0 ? total : 1) * 2 * sizeof(*starts));
+    if (!starts || (by_id && !ids)) {
+        free(ids);
+        free(starts);
+        return LX_ENOMEM;
+    }
+    const char** ends = starts + (total > 0 ? total : 1);
+
+    map_range(file, frame->atoms_offset, frame->end);
+    scanner_t sc;
+    scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
+    const char* limit = file->data + frame->end;
+
+    int err = LX_OK;
+    for (int64_t r = 0; r < n && !err; r++) {
+        int count = scan_row(&sc, starts, ends, total);
+        if (count != total) {
+            err = LX_EROW;
+        } else if (by_id && !parse_i64_at(starts[id_col], ends[id_col], limit, &ids[r])) {
+            err = LX_EID;
+        } else {
+            int64_t length = ends[col] - starts[col];
+            if (length > *longest) *longest = length;
+
+            char* slot = out + r * width;
+            if (length <= width) {
+                memcpy(slot, starts[col], (size_t) length);
+                memset(slot + length, 0, (size_t) (width - length));
+            }
+        }
+        if (err) *error_line = frame->atoms_line + r;
+    }
+    if (!err && *longest > width) err = LX_EWIDTH;
+    if (!err && by_id) err = sort_rows(out, n, width / 8, ids);
+    release_range(file, frame->offset, frame->end);
+
+    free(starts);
+    free(ids);
+    return err;
+}
+
+/* 1 if the n bytes at text parse as a number, exactly as atom values do */
+int lx_parse_f64(const char* text, int64_t n, double* value) {
+    return parse_f64(text, text + n, value);
+}
+
+static inline int64_t find_id(const int64_t* ids, int64_t n, int64_t id) {
+    int64_t lo = 0, hi = n;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        if (ids[mid] < id) lo = mid + 1;
+        else               hi = mid;
+    }
+    return (lo < n && ids[lo] == id) ? lo : -1;
+}
+
+/* 0 if a value does not parse or the row has the wrong number of tokens */
+static int parse_row(const char** starts, const char** ends, int count, const int32_t* wanted,
+                     int total, const char* limit, double* row) {
+    int seen = count < total ? count : total;
+    for (int j = 0; j < seen; j++) {
+        int k = wanted[j];
+        if (k >= 0 && unlikely(!parse_f64_at(starts[j], ends[j], limit, &row[k]))) return 0;
+    }
+    return count == total;
+}
+
+/* lx_read for only the atoms with these ascending ids; other rows are checked only for their id */
+static int read_ids(const lx_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
+                    const int64_t* ids, int64_t n_ids, double* out, int64_t* error_line,
+                    convert_t* convert) {
+    *error_line = 0;
+    if (i < 0 || i >= file->n_frames) return LX_ERANGE;
+    if (n_ids < 0) return LX_ECAPACITY;
+    for (int64_t s = 1; s < n_ids; s++) {
+        if (ids[s] <= ids[s - 1]) return LX_EID;
+    }
+
+    const lx_frame_t* frame = &file->frames[i];
+    int id_col;
+    int total = count_columns(frame, file->data, &id_col);
+    if (id_col < 0) return n_ids ? LX_EMISSING : LX_OK;
+    if (convert) frame_box(frame, convert);
+
+    int err = LX_OK;
+    int32_t* wanted = map_columns(cols, n_cols, total, &err);
+    if (!wanted) return err;
+
+    char* found = calloc((size_t) (n_ids > 0 ? n_ids : 1), 1);
+    const char** starts = malloc((size_t) total * 2 * sizeof(*starts));
+    if (!found || !starts) {
+        free(found);
+        free(starts);
+        free(wanted);
+        return LX_ENOMEM;
+    }
+    const char** ends = starts + total;
+
+    map_range(file, frame->atoms_offset, frame->end);
+    scanner_t sc;
+    scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
+    const char* limit = file->data + frame->end;
+    int64_t n_found = 0;
+
+    for (int64_t r = 0; r < frame->n_atoms && !err; r++) {
+        int count = scan_row(&sc, starts, ends, total);
+        int64_t id;
+
+        if (count <= id_col || !parse_i64_at(starts[id_col], ends[id_col], limit, &id)) {
+            err = LX_EID;
+        } else {
+            int64_t s = find_id(ids, n_ids, id);
+            if (s >= 0) {
+                double parsed[6];
+                double* row = convert ? parsed : out + s * n_cols;
+
+                if (found[s]) err = LX_EID;
+                else if (!parse_row(starts, ends, count, wanted, total, limit, row)) err = LX_EROW;
+                else if (convert) real_position(parsed, convert, out + s * 3);
+
+                found[s] = 1;
+                n_found++;
+            }
+        }
+        if (err) *error_line = frame->atoms_line + r;
+    }
+    if (!err && n_found != n_ids) err = LX_EMISSING;
+    release_range(file, frame->offset, frame->end);
+
+    free(starts);
+    free(found);
+    free(wanted);
+    return err;
+}
+
+int lx_read_ids(const lx_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
+                const int64_t* ids, int64_t n_ids, double* out, int64_t* error_line) {
+    return read_ids(file, i, cols, n_cols, ids, n_ids, out, error_line, NULL);
+}
+
+/*
+Real positions while parsing: cols are x y z (or xs ys zs with LX_SCALED), then ix iy iz
+if any. LX_SHIFT subtracts the box origin. ids NULL reads every atom, sorted by id.
+*/
+int lx_read_positions(const lx_file* file, int64_t i, const int32_t* cols, int32_t n_cols,
+                      int flags, const int64_t* ids, int64_t n_ids, double* out,
+                      int64_t capacity_rows, int64_t* error_line) {
+    *error_line = 0;
+    if (n_cols != 3 && n_cols != 6) return LX_ECOLUMN;
+
+    convert_t convert = {
+        .scaled = (flags & LX_SCALED) != 0,
+        .images = n_cols == 6,
+        .shift  = (flags & LX_SHIFT) != 0,
+    };
+    if (ids) {
+        if (capacity_rows < n_ids) return LX_ECAPACITY;
+        return read_ids(file, i, cols, n_cols, ids, n_ids, out, error_line, &convert);
+    }
+    return read_frame(file, i, cols, n_cols, 1, out, capacity_rows, error_line, 0, &convert);
+}

@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Builds
+*.so
+*.dylib
+*.dll
+*.pyd
+*.o
+*.obj
+*.exe
+build/
+dist/
+wheelhouse/
+*.egg-info/
+.eggs/
+conda-bld/
+tests/fuzz_parse
+tests/fuzz_scan
+
+# Frame indexes
+.*_lammpsx.idx
+.*_lammpsx.idx.*.tmp
+
+# benchmark/results and profile.txt are kept
+benchmark/data/
+benchmark/profile/perf.data*
+
+# LAMMPS
+log.lammps
+log.cite
+
+# Editors and OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+Thumbs.db
