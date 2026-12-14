@@ -119,6 +119,42 @@ try:
 except lammpsx.LammpsxError:
     pass
 
+# General triclinic boxes (dump_modify triclinic/general yes): edge vectors and origin, refused
+GENERAL = """ITEM: TIMESTEP
+0
+ITEM: NUMBER OF ATOMS
+2
+ITEM: BOX BOUNDS abc origin pp pp pp
+10.0 0.0 0.0 0.0
+2.0 9.0 0.0 0.0
+1.0 1.0 8.0 0.0
+ITEM: ATOMS id type x y z
+1 1 1.0 2.0 3.0
+2 1 8.0 7.5 7.0
+"""
+with open(path, "w") as f:
+    f.write(GENERAL)
+try:
+    lammpsx.Universe(path, cache_index=False)
+    raise AssertionError("general triclinic box should fail")
+except lammpsx.LammpsxError as e:
+    assert "general triclinic" in str(e), e
+
+# A box line with more numbers than its header says
+for box in ("pp pp pp", "xy xz yz pp pp pp"):
+    lines = ["0.0 10.0 0.0", "0.0 9.0 0.0", "0.0 8.0 0.0"]
+    if box == "pp pp pp":
+        lines = [line.rsplit(" ", 1)[0] for line in lines]
+    lines[1] += " 4.0"
+    with open(path, "w") as f:
+        f.write(GENERAL.replace("abc origin pp pp pp", box)
+                .replace("10.0 0.0 0.0 0.0\n2.0 9.0 0.0 0.0\n1.0 1.0 8.0 0.0", "\n".join(lines)))
+    try:
+        lammpsx.Universe(path, cache_index=False)
+        raise AssertionError(f"extra number on a {box!r} box line should fail")
+    except lammpsx.LammpsxError as e:
+        assert "malformed dump header" in str(e), e
+
 # A dropped Universe unmaps its file without waiting for the garbage collector
 import gc
 import weakref

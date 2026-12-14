@@ -13,8 +13,8 @@ keywords:
   - molecular dynamics
   - trajectory
   - file parsing
-version: "1.0.0"
-date-released: 2026-12-13
+version: "1.1.0"
+date-released: 2026-12-14
 url: "https://lammpsx.farismuhd.dev"
 repository-code: "https://github.com/farismuhammad17/lammpsx"
 license: "MIT"

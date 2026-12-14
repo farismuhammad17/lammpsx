@@ -3,4 +3,4 @@ from lammpsx.universe import AtomGroup, DataReader, DumpReader, Timestep, Topolo
 
 __all__ = ["Universe", "AtomGroup", "DumpReader", "DataReader", "Timestep", "TopologyGroup",
            "LammpsxError"]
-__version__ = "1.0.0"
+__version__ = "1.1.0"

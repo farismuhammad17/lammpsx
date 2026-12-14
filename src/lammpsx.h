@@ -21,6 +21,7 @@
 #define LX_ECOLUMN      9
 #define LX_EMISSING     10
 #define LX_EWIDTH       11
+#define LX_EBOX         12
 
 // lx_read_positions flags
 #define LX_SCALED       1

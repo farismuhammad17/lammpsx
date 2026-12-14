@@ -18,7 +18,9 @@ Coming from MDAnalysis, ASE, OVITO or a hand-written reader? See [Porting](https
 
 ## Benchmark
 
-![Read time of lammpsx, MDAnalysis, ASE, OVITO and mdapy](https://raw.githubusercontent.com/farismuhammad17/lammpsx/main/benchmark/results/benchmark.png)
+![Read time of lammpsx, MDAnalysis, ASE, OVITO and mdapy](https://raw.githubusercontent.com/farismuhammad17/lammpsx/main/benchmark/results/time.png)
+
+<img src="https://raw.githubusercontent.com/farismuhammad17/lammpsx/main/benchmark/results/throughput.png" alt="Read speed in MB/s of each reader" width="49%"> <img src="https://raw.githubusercontent.com/farismuhammad17/lammpsx/main/benchmark/results/memory.png" alt="Peak memory of each reader" width="49%">
 
 Every atom position of every frame of a LAMMPS melt dump, read into one array, warm page cache. Every reader's array is checked against lammpsx's. How it is measured, and how to run it yourself, is in [benchmark/README.md](https://github.com/farismuhammad17/lammpsx/blob/main/benchmark/README.md); the raw numbers are in [benchmark/results](https://github.com/farismuhammad17/lammpsx/tree/main/benchmark/results). This table is copied from `benchmark/results/benchmark.md` whenever the benchmark runs:
 
@@ -28,36 +30,36 @@ aarch64, 8 cores, Linux-6.18.33.2-microsoft-standard-WSL2-aarch64-with-glibc2.43
 
 | library | version | file | read, median s (min-max) | MB/s | import (s) | import + read (s) | first run (s) | cores used | peak memory (MB) | of which imports (MB) | max abs diff vs first library |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| lammpsx | 1.0.0 | 10mb | 0.071 (0.067-0.095) | 143.7 | 0.009 | 0.079 | 0.193 | 2.0 | 59 | 36 | 0.00e+00 |
-| lammpsx, 1 thread | 1.0.0 | 10mb | 0.097 (0.079-0.101) | 104.7 | 0.010 | 0.107 | 0.099 | 1.0 | 56 | 36 | 0.00e+00 |
-| MDAnalysis | 2.11.0 | 10mb | 0.704 (0.649-0.734) | 14.5 | 0.358 | 1.037 | 1.872 | 1.0 | 94 | 89 | 9.52e-07 |
-| ASE | 3.30.0 | 10mb | 0.285 (0.275-0.330) | 35.9 | 0.331 | 0.615 | 1.180 | 1.0 | 102 | 86 | 0.00e+00 |
-| OVITO | 3.18.0 | 10mb | 0.277 (0.181-0.310) | 36.8 | 0.143 | 0.413 | 1.098 | 1.0 | 105 | 87 | 0.00e+00 |
-| mdapy | 2.2.1 | 10mb | 0.254 (0.194-0.280) | 40.2 | 0.198 | 0.455 | 1.051 | 1.0 | 120 | 88 | 0.00e+00 |
-| lammpsx | 1.0.0 | 50mb | 0.168 (0.144-0.179) | 293.6 | 0.010 | 0.178 | 0.153 | 3.4 | 89 | 36 | 0.00e+00 |
-| lammpsx, 1 thread | 1.0.0 | 50mb | 0.253 (0.231-0.279) | 195.3 | 0.010 | 0.264 | 0.291 | 1.0 | 89 | 36 | 0.00e+00 |
-| MDAnalysis | 2.11.0 | 50mb | 3.081 (2.953-3.129) | 16.1 | 0.335 | 3.416 | 3.543 | 1.0 | 108 | 87 | 9.52e-07 |
-| ASE | 3.30.0 | 50mb | 1.328 (1.135-1.425) | 37.2 | 0.329 | 1.657 | 1.553 | 1.0 | 162 | 86 | 0.00e+00 |
-| OVITO | 3.18.0 | 50mb | 0.597 (0.556-0.767) | 82.9 | 0.143 | 0.732 | 0.764 | 1.0 | 140 | 87 | 0.00e+00 |
-| mdapy | 2.2.1 | 50mb | 0.467 (0.412-0.719) | 106.0 | 0.198 | 0.667 | 0.747 | 0.9 | 176 | 88 | 0.00e+00 |
-| lammpsx | 1.0.0 | 100mb | 0.181 (0.149-0.267) | 570.8 | 0.009 | 0.189 | 0.200 | 3.2 | 129 | 36 | 0.00e+00 |
-| lammpsx, 1 thread | 1.0.0 | 100mb | 0.441 (0.367-0.496) | 233.9 | 0.011 | 0.452 | 0.480 | 1.0 | 129 | 36 | 0.00e+00 |
-| MDAnalysis | 2.11.0 | 100mb | 6.116 (6.081-6.499) | 16.9 | 0.348 | 6.455 | 6.568 | 1.0 | 131 | 89 | 1.90e-06 |
-| ASE | 3.30.0 | 100mb | 2.606 (2.590-2.906) | 39.6 | 0.330 | 2.945 | 3.006 | 1.0 | 245 | 86 | 0.00e+00 |
-| OVITO | 3.18.0 | 100mb | 1.138 (1.087-1.166) | 90.8 | 0.139 | 1.274 | 1.306 | 1.0 | 181 | 87 | 0.00e+00 |
-| mdapy | 2.2.1 | 100mb | 0.883 (0.772-1.043) | 117.0 | 0.206 | 1.082 | 1.080 | 1.0 | 251 | 87 | 0.00e+00 |
-| lammpsx | 1.0.0 | 500mb | 0.601 (0.589-0.687) | 834.8 | 0.010 | 0.610 | 0.631 | 3.9 | 422 | 36 | 0.00e+00 |
-| lammpsx, 1 thread | 1.0.0 | 500mb | 1.949 (1.891-2.128) | 257.3 | 0.010 | 1.959 | 2.055 | 1.0 | 248 | 36 | 0.00e+00 |
-| MDAnalysis | 2.11.0 | 500mb | 28.509 (28.016-29.368) | 17.6 | 0.341 | 28.840 | 29.573 | 1.0 | 422 | 87 | 1.90e-06 |
-| ASE | 3.30.0 | 500mb | 12.606 (12.385-12.778) | 39.8 | 0.351 | 12.937 | 13.124 | 1.0 | 837 | 86 | 0.00e+00 |
-| OVITO | 3.18.0 | 500mb | 4.971 (4.898-5.177) | 100.9 | 0.160 | 5.167 | 5.055 | 1.0 | 507 | 87 | 0.00e+00 |
-| mdapy | 2.2.1 | 500mb | 3.137 (2.984-3.465) | 159.9 | 0.196 | 3.305 | 3.630 | 1.0 | 818 | 88 | 0.00e+00 |
-| lammpsx | 1.0.0 | 1gb | 1.179 (1.165-1.370) | 880.1 | 0.010 | 1.189 | 1.202 | 4.6 | 814 | 36 | 0.00e+00 |
-| lammpsx, 1 thread | 1.0.0 | 1gb | 3.990 (3.902-4.338) | 260.0 | 0.007 | 3.997 | 4.122 | 1.0 | 814 | 36 | 0.00e+00 |
-| MDAnalysis | 2.11.0 | 1gb | 58.244 (57.705-59.518) | 17.8 | 0.346 | 58.606 | 57.783 | 1.0 | 814 | 87 | 3.81e-06 |
-| ASE | 3.30.0 | 1gb | 26.469 (26.231-26.791) | 39.2 | 0.349 | 26.818 | 26.678 | 1.0 | 1624 | 86 | 0.00e+00 |
-| OVITO | 3.18.0 | 1gb | 10.000 (9.684-10.578) | 103.7 | 0.147 | 10.139 | 9.805 | 1.0 | 907 | 87 | 0.00e+00 |
-| mdapy | 2.2.1 | 1gb | 6.700 (6.544-6.855) | 154.8 | 0.201 | 6.901 | 7.382 | 1.0 | 1564 | 88 | 0.00e+00 |
+| lammpsx | 1.1.0 | 10mb | 0.035 (0.031-0.094) | 289.6 | 0.008 | 0.043 | 0.054 | 1.8 | 62 | 36 | 0.00e+00 |
+| lammpsx, 1 thread | 1.1.0 | 10mb | 0.066 (0.040-0.094) | 155.5 | 0.013 | 0.083 | 0.059 | 1.0 | 56 | 36 | 0.00e+00 |
+| MDAnalysis | 2.11.0 | 10mb | 0.593 (0.570-0.773) | 17.2 | 0.337 | 0.932 | 1.245 | 1.0 | 92 | 87 | 9.52e-07 |
+| ASE | 3.30.0 | 10mb | 0.247 (0.222-0.340) | 41.4 | 0.321 | 0.567 | 1.102 | 1.0 | 102 | 86 | 0.00e+00 |
+| OVITO | 3.18.0 | 10mb | 0.306 (0.162-0.315) | 33.4 | 0.151 | 0.453 | 1.030 | 1.0 | 105 | 87 | 0.00e+00 |
+| mdapy | 2.2.1 | 10mb | 0.191 (0.111-0.277) | 53.5 | 0.214 | 0.405 | 0.603 | 1.0 | 119 | 88 | 0.00e+00 |
+| lammpsx | 1.1.0 | 50mb | 0.105 (0.057-0.124) | 469.9 | 0.008 | 0.114 | 0.118 | 2.6 | 90 | 36 | 0.00e+00 |
+| lammpsx, 1 thread | 1.1.0 | 50mb | 0.179 (0.147-0.187) | 276.1 | 0.009 | 0.189 | 0.186 | 1.0 | 89 | 36 | 0.00e+00 |
+| MDAnalysis | 2.11.0 | 50mb | 2.931 (2.837-3.051) | 16.9 | 0.349 | 3.280 | 3.199 | 1.0 | 109 | 87 | 9.52e-07 |
+| ASE | 3.30.0 | 50mb | 1.416 (1.147-1.447) | 34.9 | 0.337 | 1.735 | 1.610 | 1.0 | 162 | 86 | 0.00e+00 |
+| OVITO | 3.18.0 | 50mb | 0.516 (0.454-0.727) | 95.9 | 0.144 | 0.688 | 0.764 | 1.0 | 136 | 87 | 0.00e+00 |
+| mdapy | 2.2.1 | 50mb | 0.566 (0.367-0.648) | 87.4 | 0.207 | 0.791 | 0.788 | 1.0 | 176 | 88 | 0.00e+00 |
+| lammpsx | 1.1.0 | 100mb | 0.163 (0.118-0.223) | 634.6 | 0.009 | 0.171 | 0.218 | 2.5 | 129 | 36 | 0.00e+00 |
+| lammpsx, 1 thread | 1.1.0 | 100mb | 0.296 (0.228-0.354) | 348.7 | 0.009 | 0.303 | 0.288 | 1.0 | 129 | 36 | 0.00e+00 |
+| MDAnalysis | 2.11.0 | 100mb | 6.338 (5.999-6.595) | 16.3 | 0.368 | 6.698 | 6.719 | 1.0 | 131 | 87 | 1.90e-06 |
+| ASE | 3.30.0 | 100mb | 2.544 (2.445-2.710) | 40.6 | 0.340 | 2.934 | 2.832 | 1.0 | 245 | 86 | 0.00e+00 |
+| OVITO | 3.18.0 | 100mb | 1.270 (0.972-1.422) | 81.3 | 0.147 | 1.415 | 1.127 | 1.0 | 181 | 87 | 0.00e+00 |
+| mdapy | 2.2.1 | 100mb | 0.760 (0.671-1.107) | 135.9 | 0.220 | 1.018 | 0.943 | 1.0 | 251 | 88 | 0.00e+00 |
+| lammpsx | 1.1.0 | 500mb | 0.509 (0.428-0.513) | 984.3 | 0.010 | 0.520 | 0.494 | 3.6 | 335 | 36 | 0.00e+00 |
+| lammpsx, 1 thread | 1.1.0 | 500mb | 1.366 (1.280-1.561) | 367.0 | 0.009 | 1.374 | 1.401 | 1.0 | 422 | 36 | 0.00e+00 |
+| MDAnalysis | 2.11.0 | 500mb | 28.883 (28.196-29.714) | 17.4 | 0.382 | 29.321 | 30.474 | 1.0 | 422 | 87 | 1.90e-06 |
+| ASE | 3.30.0 | 500mb | 12.942 (12.323-13.583) | 38.7 | 0.352 | 13.292 | 12.976 | 1.0 | 837 | 86 | 0.00e+00 |
+| OVITO | 3.18.0 | 500mb | 4.876 (4.827-5.209) | 102.8 | 0.152 | 5.033 | 4.765 | 1.0 | 507 | 87 | 0.00e+00 |
+| mdapy | 2.2.1 | 500mb | 3.200 (3.072-3.431) | 156.7 | 0.267 | 3.438 | 5.403 | 1.0 | 818 | 88 | 0.00e+00 |
+| lammpsx | 1.1.0 | 1gb | 0.969 (0.903-1.133) | 1070.4 | 0.010 | 0.982 | 0.991 | 3.5 | 814 | 36 | 0.00e+00 |
+| lammpsx, 1 thread | 1.1.0 | 1gb | 2.696 (2.591-2.922) | 384.8 | 0.010 | 2.706 | 2.647 | 1.0 | 814 | 36 | 0.00e+00 |
+| MDAnalysis | 2.11.0 | 1gb | 60.510 (59.281-61.341) | 17.1 | 0.448 | 60.968 | 62.433 | 1.0 | 814 | 87 | 3.81e-06 |
+| ASE | 3.30.0 | 1gb | 28.728 (26.640-29.258) | 36.1 | 0.388 | 29.116 | 32.003 | 1.0 | 1624 | 86 | 0.00e+00 |
+| OVITO | 3.18.0 | 1gb | 10.314 (10.104-10.673) | 100.6 | 0.159 | 10.514 | 9.972 | 1.0 | 907 | 87 | 0.00e+00 |
+| mdapy | 2.2.1 | 1gb | 7.069 (6.664-7.313) | 146.7 | 0.270 | 7.368 | 8.632 | 1.0 | 1564 | 88 | 0.00e+00 |
 
 read: the read alone, ranked and plotted. import: the library's own imports on top of numpy, median. import + read: what a script waits for, median. first run: the untimed warm-up run, import + read, the first time the library's files load after the previous size or library; for information, it changes from run to run.
 
@@ -166,12 +168,16 @@ A dump lammpsx has open is memory-mapped, and Windows does not let a mapped file
 
 ### What it reads
 
-- Any columns named in `ITEM: ATOMS`, numbers or text; orthogonal and triclinic boxes
+lammpsx reads LAMMPS text dumps from `dump atom` and `dump custom`. Other dump styles (`local`, `grid`, `xyz`, `yaml`, `cfg`), binary dumps and compressed dumps (`.gz`, `.zst`) are not read.
+
+- Any columns named in `ITEM: ATOMS`, numbers or text; orthogonal and triclinic boxes (`xy xz yz`)
 - Atom counts that change between frames, ids that are not 1..N
 - `ITEM: UNITS` and `ITEM: TIME`, CRLF line endings, no final newline
 - A truncated last frame (dropped, and counted in `trajectory.truncated_frames`)
 - `nan`, `inf`, `.5`, `5.`, `1E+300`, subnormals, 17-digit output, in any locale
 - Bad rows, reported with their frame and line
+
+General triclinic boxes (`ITEM: BOX BOUNDS abc origin`, from `dump_modify triclinic/general yes`) are refused with an error, not read: their atoms are in a rotated frame. A box line with more numbers than its header says is an error too.
 
 ## Why it is so fast
 

@@ -8,6 +8,7 @@
 Two row scanners that must agree byte for byte. The scalar one walks a byte at a time.
 The SIMD one turns 64 bytes into separator and newline bitmasks and reads tokens off the
 bits; GCC vector extensions give NEON on arm64 and SSE2 on x86-64, so no run-time CPU check.
+Both give only where tokens start; the parsers find where they end.
 */
 
 #if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -17,6 +18,7 @@ bits; GCC vector extensions give NEON on arm64 and SSE2 on x86-64, so no run-tim
 #endif
 
 #define BLOCK           64
+#define SCAN_SLACK      8   // Slots past cap the SIMD scanner may write
 
 static inline const char* line_end(const char* p, const char* end) {
     const char* newline = memchr(p, '\n', (size_t) (end - p));
@@ -45,26 +47,21 @@ typedef struct {
     int         simd;
 
     const char* block;
-    uint64_t    events;     // Not yet visited
-    uint64_t    starts;
-    uint64_t    ends;
-    uint64_t    newlines;
+    uint64_t    starts;     // Not yet handed out
+    uint64_t    newlines;   // Rows not yet ended
     int         after_sep;  // Byte before the next block is a separator
     int         padded;     // Last, newline-padded block read
 } scanner_t;
 
 /* Returns the row's token count, which can be more than cap */
-static int scan_row_scalar(scanner_t* sc, const char** starts, const char** ends, int cap) {
+static int scan_row_scalar(scanner_t* sc, const char** starts, int cap) {
     const char* eol = line_end(sc->p, sc->end);
     const char* token = sc->p;
     const char* token_end;
     int count = 0;
 
     while ((token = next_token(token, eol, &token_end))) {
-        if (count < cap) {
-            starts[count] = token;
-            ends[count]   = token_end;
-        }
+        if (count < cap) starts[count] = token;
         count++;
         token = token_end;
     }
@@ -142,37 +139,56 @@ static int next_block(scanner_t* sc) {
 
     sc->block     = sc->p;
     sc->starts    = ~sep & sep_before;
-    sc->ends      = sep & ~sep_before;
     sc->newlines  = newline;
-    sc->events    = sc->starts | sc->ends | sc->newlines;
     sc->after_sep = (int) (sep >> 63);
     sc->p        += BLOCK;
     return 1;
 }
 
-static int scan_row_simd(scanner_t* sc, const char** starts, const char** ends, int cap) {
-    const char* token = NULL;
+/*
+The starts in bits go to starts[count...], in order. With room, they go 8 at a time, with
+no test per token, writing up to 7 slots past the last; starts holds cap + SCAN_SLACK.
+*/
+static inline int take_starts(const char* block, uint64_t bits, const char** starts, int count,
+                              int cap) {
+    int n = __builtin_popcountll(bits);
+
+    if (__builtin_expect(count + n <= cap, 1)) {
+        const char** out = starts + count;
+        for (int i = 0; i < n; i += 8) {
+            for (int j = 0; j < 8; j++) {
+                // The top bit makes ctz defined once bits runs out; those slots are spare
+                out[i + j] = block + __builtin_ctzll(bits | (1ULL << 63));
+                bits &= bits - 1;
+            }
+        }
+    } else {
+        for (int t = count; bits; t++, bits &= bits - 1) {
+            if (t < cap) starts[t] = block + __builtin_ctzll(bits);
+        }
+    }
+    return count + n;
+}
+
+/* A row's starts go out a block at a time: those before its newline, or the whole block */
+static int scan_row_simd(scanner_t* sc, const char** starts, int cap) {
     int count = 0;
 
     while (1) {
-        while (sc->events == 0) {
-            if (!next_block(sc)) return count;
+        const char* block = sc->block;
+        uint64_t bits     = sc->starts;
+        uint64_t newlines = sc->newlines;
+
+        if (newlines) {
+            uint64_t before = (newlines & (0 - newlines)) - 1;
+            sc->starts   = bits & ~before;
+            sc->newlines = newlines & (newlines - 1);
+            return take_starts(block, bits & before, starts, count, cap);
         }
 
-        int k = __builtin_ctzll(sc->events);
-        uint64_t bit = sc->events & (0 - sc->events);
-        sc->events ^= bit;
-        const char* at = sc->block + k;
-
-        if (sc->ends & bit) {
-            if (count < cap) {
-                starts[count] = token;
-                ends[count]   = at;
-            }
-            count++;
-        }
-        if (sc->newlines & bit) return count;
-        if (sc->starts & bit) token = at;
+        sc->starts = 0;
+        count = take_starts(block, bits, starts, count, cap);
+        if (!next_block(sc)) return count;
     }
 }
 
@@ -247,11 +263,11 @@ static inline const char* skip_lines(const char* p, const char* end, int64_t n, 
     return skip_lines_scalar(p, end, n, found);
 }
 
-static inline int scan_row(scanner_t* sc, const char** starts, const char** ends, int cap) {
+static inline int scan_row(scanner_t* sc, const char** starts, int cap) {
 #if LX_HAVE_SIMD
-    if (sc->simd) return scan_row_simd(sc, starts, ends, cap);
+    if (sc->simd) return scan_row_simd(sc, starts, cap);
 #endif
-    return scan_row_scalar(sc, starts, ends, cap);
+    return scan_row_scalar(sc, starts, cap);
 }
 
 #endif

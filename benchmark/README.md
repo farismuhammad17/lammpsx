@@ -29,9 +29,9 @@ pip install "lammpsx[benchmark]"      # or, from a clone: pip install -e ".[benc
     python3 benchmark.py --no-save            # print the results, write nothing
     python3 benchmark.py --plot-only
 
-Any dump in `data/` named `melt_NAME.lammpstrj` is picked up, and called NAME in the table and on the plot; `--sizes` takes those names.
+Any dump in `data/` named `melt_NAME.lammpstrj` can be run, and is called NAME in the table and on the plot; `--sizes` takes those names. Without `--sizes`, only the ones in `DEFAULT_SIZES` at the top of `benchmark.py` run (10mb, 50mb, 100mb, 500mb and 1gb, those that are made), so a big one-off dump can sit in `data/` without joining every run; `--sizes all` runs every dump there.
 
-Results go to `results/`: `benchmark.json` (raw numbers), `benchmark.md` (the same as a table) and `benchmark.png` (the plot). Each run adds to the results already there: a library and size measured again replaces its old numbers, the rest stay, so sizes can be run one at a time and still end up on one plot. Results are only combined when they were measured the same way (same CPU, core count, cache mode and `--rounds`); otherwise, or with `--fresh`, the new run replaces them. `--no-save` only prints the table, leaving `results/` and the README alone.
+Results go to `results/`: `benchmark.json` (raw numbers), `benchmark.md` (the same as a table) and three plots against file size: `time.png` (read time), `throughput.png` (MB/s) and `memory.png` (peak memory). Each run adds to the results already there: a library and size measured again replaces its old numbers, the rest stay, so sizes can be run one at a time and still end up on one plot. Results are only combined when they were measured the same way (same CPU, core count, cache mode and `--rounds`); otherwise, or with `--fresh`, the new run replaces them. `--no-save` only prints the table, leaving `results/` and the README alone.
 
 The plot is log-log: time against file size, with every dump as a named tick. A library whose time grows in proportion to the file is a straight line, and the vertical gap between two lines is how many times faster one is, the same at every size.
 

@@ -1,0 +1,23 @@
+v1.1.0
+
+Faster row scanning
+- 1gb dump, 1 thread: 3.99 s -> 2.70 s (260 -> 385 MB/s, 1.48x); all threads: 1.18 s -> 0.97 s (880 -> 1070 MB/s)
+- The SIMD scanner keeps its block state in locals instead of reloading the scanner struct for every token
+- Scanners hand out token starts only; the row parsers find each token's end themselves (open mode), stopping at the same byte as before, so parsed values are unchanged
+- Each row's starts are written a block at a time, 8 per batch with no per-token branch; starts buffers get 8 slots of slack
+- fuzz_scan checks the scanner never writes past that slack; fuzz_parse checks open parsing against bounded parsing on random tails
+
+Box fixes
+- General triclinic boxes (BOX BOUNDS abc origin, from dump_modify triclinic/general yes) are refused with a clear error instead of being misread as orthogonal
+- A box line with more numbers than its header says is now a "malformed dump header" error
+- The index cache format is bumped (LXINDEX2), so indexes written by 1.0 are rebuilt
+- New error code LX_EBOX (12) for the refused box
+- lx_strerror covers every error code (the text-width error used to show "unknown error")
+
+Benchmark
+- Three plots against file size: read time, MB/s and peak memory (time.png, throughput.png, memory.png); benchmark.png is gone
+- DEFAULT_SIZES at the top of benchmark.py picks what runs without --sizes; --sizes all runs every dump in data/
+
+Packaging and docs
+- Windows ARM64 wheels (windows-11-arm runner)
+- README says which dumps are read: atom and custom text dumps, not other styles, binary or compressed dumps

@@ -1,5 +1,5 @@
 /*
-The SIMD row scanner against the scalar one: same rows, tokens and skip_lines results.
+The SIMD row scanner against the scalar one: same rows, token starts and skip_lines results.
 Each buffer ends right before an unreadable page, so any overread crashes.
 
     tests/fuzz_scan [count]
@@ -18,6 +18,7 @@ Each buffer ends right before an unreadable page, so any overread crashes.
 #define MAX_LEN         1024
 #define MAX_REPORTS     20
 #define MAX_CAP         16
+#define CANARY          8   // Slots past the SIMD scanner's slack that must stay untouched
 
 static uint64_t rng_state = 0x2545F4914F6CDD1DULL;
 static int64_t  n_failed  = 0;
@@ -86,21 +87,28 @@ static void check_buffer(const char* p, size_t len) {
     simd.simd   = 1;
 
     const char* starts_a[MAX_CAP];
-    const char* ends_a[MAX_CAP];
-    const char* starts_b[MAX_CAP];
-    const char* ends_b[MAX_CAP];
+    const char* starts_b[MAX_CAP + SCAN_SLACK + CANARY];
 
     for (int64_t r = 0; r < rows; r++) {
         int cap = below(MAX_CAP + 1);
-        int a = scan_row_scalar(&scalar, starts_a, ends_a, cap);
-        int b = scan_row_simd(&simd, starts_b, ends_b, cap);
+        for (int t = cap + SCAN_SLACK; t < cap + SCAN_SLACK + CANARY; t++) starts_b[t] = p;
+
+        int a = scan_row_scalar(&scalar, starts_a, cap);
+        int b = scan_row_simd(&simd, starts_b, cap);
+
+        for (int t = cap + SCAN_SLACK; t < cap + SCAN_SLACK + CANARY; t++) {
+            if (starts_b[t] != p) {
+                report("write past the slack", p, len, r);
+                return;
+            }
+        }
 
         if (a != b) {
             report("token count", p, len, r);
             return;
         }
         for (int t = 0; t < a && t < cap; t++) {
-            if (starts_a[t] != starts_b[t] || ends_a[t] != ends_b[t]) {
+            if (starts_a[t] != starts_b[t]) {
                 report("token position", p, len, r);
                 return;
             }

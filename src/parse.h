@@ -28,6 +28,7 @@
 #define likely(x)       __builtin_expect(!!(x), 1)
 #define unlikely(x)     __builtin_expect(!!(x), 0)
 #define RARE_FUNC       __attribute__((cold, noinline))
+#define ALWAYS_INLINE   inline __attribute__((always_inline))
 
 #if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     #define LX_HAVE_SWAR    1
@@ -57,6 +58,23 @@ static const uint64_t pow10_u64[9] = {
 
 static inline int is_digit(char c) {
     return (unsigned char) (c - '0') < 10;
+}
+
+/* Space, tab, CR or newline: what ends a token in a row */
+static inline int is_sep(char c) {
+    unsigned char u = (unsigned char) c;
+    return u <= ' ' && ((0x100002600ULL >> u) & 1);
+}
+
+/* An open token's end: its first separator, or stop */
+static inline const char* find_end(const char* token, const char* stop) {
+    while (token < stop && !is_sep(*token)) token++;
+    return token;
+}
+
+/* Whether p is past the last byte of the token */
+static inline int at_end(const char* p, const char* stop, int open) {
+    return p == stop || (open && is_sep(*p));
 }
 
 #if LX_HAVE_SWAR
@@ -148,6 +166,12 @@ static RARE_FUNC int parse_f64_slow(const char* token, const char* token_end, do
 
     if (buf != small) free(buf);
     return ok;
+}
+
+/* parse_f64_slow, finding an open token's end first */
+static RARE_FUNC int parse_f64_rare(const char* token, const char* stop, int open,
+                                    double* value) {
+    return parse_f64_slow(token, open ? find_end(token, stop) : stop, value);
 }
 
 #if defined(__SIZEOF_INT128__)
@@ -254,13 +278,16 @@ static inline int eisel_lemire(uint64_t w, int64_t q, int negative, double* valu
 /*
 Parses the float token whole, bit for bit as strtod in the C locale, or fails. Clinger for
 at most 19 digits that fit 2^53 with 10^22 at most (one exact multiply or divide), then
-Eisel-Lemire for other short mantissas, then strtod. limit is how far bytes may be read.
+Eisel-Lemire for other short mantissas, then strtod.
+
+Closed, stop is the token's end. Open, the token ends at its first separator and stop is
+how far bytes may be read; nothing is read past the separator but the 8-byte digit chunks.
 */
-static inline int parse_f64_at(const char* token, const char* token_end, const char* limit,
-                               double* value) {
+static ALWAYS_INLINE int parse_f64_to(const char* token, const char* stop, int open,
+                                      double* value) {
     const char* p = token;
     int negative = 0;
-    if (p < token_end && (*p == '-' || *p == '+')) {
+    if (p < stop && (*p == '-' || *p == '+')) {
         negative = (*p == '-');
         p++;
     }
@@ -268,36 +295,36 @@ static inline int parse_f64_at(const char* token, const char* token_end, const c
     uint64_t mantissa = 0;
     int digits = 0;
 
-    int64_t whole = read_digits(&p, token_end, limit, &mantissa, &digits);
-    if (unlikely(whole < 0)) return parse_f64_slow(token, token_end, value);
+    int64_t whole = read_digits(&p, stop, stop, &mantissa, &digits);
+    if (unlikely(whole < 0)) return parse_f64_rare(token, stop, open, value);
 
     int64_t fraction = 0;
-    if (p < token_end && *p == '.') {
+    if (p < stop && *p == '.') {
         p++;
-        fraction = read_digits(&p, token_end, limit, &mantissa, &digits);
-        if (unlikely(fraction < 0)) return parse_f64_slow(token, token_end, value);
+        fraction = read_digits(&p, stop, stop, &mantissa, &digits);
+        if (unlikely(fraction < 0)) return parse_f64_rare(token, stop, open, value);
     }
-    if (unlikely(whole + fraction == 0)) return parse_f64_slow(token, token_end, value);
+    if (unlikely(whole + fraction == 0)) return parse_f64_rare(token, stop, open, value);
 
     int64_t exponent = -fraction;
-    if (p < token_end && (*p == 'e' || *p == 'E')) {
+    if (p < stop && (*p == 'e' || *p == 'E')) {
         p++;
         int exp_negative = 0;
-        if (p < token_end && (*p == '-' || *p == '+')) {
+        if (p < stop && (*p == '-' || *p == '+')) {
             exp_negative = (*p == '-');
             p++;
         }
-        if (unlikely(p == token_end || !is_digit(*p))) {
-            return parse_f64_slow(token, token_end, value);
+        if (unlikely(p == stop || !is_digit(*p))) {
+            return parse_f64_rare(token, stop, open, value);
         }
 
         int64_t e = 0;
-        for (; p < token_end && is_digit(*p); p++) {
+        for (; p < stop && is_digit(*p); p++) {
             if (e < 100000) e = e * 10 + (*p - '0');
         }
         exponent += exp_negative ? -e : e;
     }
-    if (unlikely(p != token_end)) return parse_f64_slow(token, token_end, value);
+    if (unlikely(!at_end(p, stop, open))) return parse_f64_rare(token, stop, open, value);
 
     if (mantissa == 0) {
         *value = negative ? -0.0 : 0.0;
@@ -307,7 +334,7 @@ static inline int parse_f64_at(const char* token, const char* token_end, const c
 #if LX_HAVE_EISEL_LEMIRE
         if (eisel_lemire(mantissa, exponent, negative, value)) return 1;
 #endif
-        return parse_f64_slow(token, token_end, value);
+        return parse_f64_rare(token, stop, open, value);
     }
 
     double v = (double) mantissa;
@@ -316,29 +343,33 @@ static inline int parse_f64_at(const char* token, const char* token_end, const c
     return 1;
 }
 
-/* parse_f64_at, reading nothing past the token */
+/* The token from token to token_end */
 static inline int parse_f64(const char* token, const char* token_end, double* value) {
-    return parse_f64_at(token, token_end, token_end, value);
+    return parse_f64_to(token, token_end, 0, value);
 }
 
-/* Parses the integer token whole, exact for every int64, or fails on overflow */
-static inline int parse_i64_at(const char* token, const char* token_end, const char* limit,
-                               int64_t* value) {
-    (void) limit;   // Unused without SWAR
+/* The token at token, ending at its first separator; bytes up to limit may be read */
+static inline int parse_f64_open(const char* token, const char* limit, double* value) {
+    return parse_f64_to(token, limit, 1, value);
+}
+
+/* Parses the integer token whole, exact for every int64, or fails on overflow; open as above */
+static ALWAYS_INLINE int parse_i64_to(const char* token, const char* stop, int open,
+                                      int64_t* value) {
     const char* p = token;
     int negative = 0;
-    if (p < token_end && (*p == '-' || *p == '+')) {
+    if (p < stop && (*p == '-' || *p == '+')) {
         negative = (*p == '-');
         p++;
     }
 
     const char* first = p;
     uint64_t v = 0;
-    while (p < token_end) {
+    while (p < stop) {
 #if LX_HAVE_SWAR
-        if (limit - p >= 8) {
+        if (stop - p >= 8) {
             uint64_t chunk;
-            int run = digit_run(p, token_end - p, &chunk);
+            int run = digit_run(p, stop - p, &chunk);
             if (run == 0) break;
 
             // Only v * 10^run + chunk can overflow
@@ -354,7 +385,7 @@ static inline int parse_i64_at(const char* token, const char* token_end, const c
         if (unlikely(__builtin_add_overflow(v, (uint64_t) (*p - '0'), &v))) return 0;
         p++;
     }
-    if (unlikely(p == first || p != token_end)) return 0;
+    if (unlikely(p == first || !at_end(p, stop, open))) return 0;
 
     uint64_t limit_value = negative ? (1ULL << 63) : (1ULL << 63) - 1;
     if (unlikely(v > limit_value)) return 0;
@@ -363,9 +394,14 @@ static inline int parse_i64_at(const char* token, const char* token_end, const c
     return 1;
 }
 
-/* parse_i64_at, reading nothing past the token */
+/* The token from token to token_end */
 static inline int parse_i64(const char* token, const char* token_end, int64_t* value) {
-    return parse_i64_at(token, token_end, token_end, value);
+    return parse_i64_to(token, token_end, 0, value);
+}
+
+/* The token at token, ending at its first separator; bytes up to limit may be read */
+static inline int parse_i64_open(const char* token, const char* limit, int64_t* value) {
+    return parse_i64_to(token, limit, 1, value);
 }
 
 #endif

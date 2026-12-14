@@ -5,6 +5,7 @@ rounds and the median counts. See README.md, "Fairness".
 
     python3 benchmark.py
     python3 benchmark.py --sizes 10mb 100mb --timeout 600
+    python3 benchmark.py --sizes all    # every dump in data/, not only DEFAULT_SIZES
     python3 benchmark.py --libraries lammpsx mdanalysis --rounds 3
     python3 benchmark.py --no-save      # print the results, write nothing
     python3 benchmark.py --cold         # evict the file from the page cache before each run
@@ -35,6 +36,9 @@ RESULTS_DIR = HERE / "results"
 README = HERE.parent / "README.md"
 README_START = "<!-- benchmark:start -->"
 README_END = "<!-- benchmark:end -->"
+
+# Run when --sizes is not given; other dumps in data/ run only when named
+DEFAULT_SIZES = ["10mb", "50mb", "100mb", "500mb", "1gb"]
 REPO_ROOT = HERE.parent
 
 # This checkout, installed or not
@@ -398,8 +402,21 @@ def table(results: list[dict], meta: dict) -> str:
               "after the previous size or library; for information, it changes from run to run."]
     return "\n".join(lines) + "\n"
 
-def plot(results: list[dict], path: Path) -> None:
-    "Median time against file size, both log, with the fastest-to-slowest range"
+# Each plot: its title, and a result's median with its fastest-to-slowest range
+PLOTS = {
+    'time': ("Time to read every position (s, log scale), median of runs; lower is better",
+             lambda r: (r['seconds'], r.get('min_seconds', r['seconds']),
+                        r.get('max_seconds', r['seconds']))),
+    'throughput': ("Read speed (MB/s, log scale), median of runs; higher is better",
+                   lambda r: (r['file_mb'] / r['seconds'],
+                              r['file_mb'] / r.get('max_seconds', r['seconds']),
+                              r['file_mb'] / r.get('min_seconds', r['seconds']))),
+    'memory': ("Peak memory of the reading process (MB, log scale); lower is better",
+               lambda r: (r['peak_mb'], r['peak_mb'], r['peak_mb'])),
+}
+
+def plot(results: list[dict], path: Path, kind: str = "time") -> None:
+    "One PLOTS measure against file size, both log, with the fastest-to-slowest range"
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -418,13 +435,15 @@ def plot(results: list[dict], path: Path) -> None:
             continue
 
         sizes = [r['file_mb'] for r in ok]
-        seconds = [r['seconds'] for r in ok]
-        low = [r['seconds'] - r.get('min_seconds', r['seconds']) for r in ok]
-        high = [r.get('max_seconds', r['seconds']) - r['seconds'] for r in ok]
-        drawn.extend(r.get('max_seconds', r['seconds']) for r in ok)
+        values = [PLOTS[kind][1](r) for r in ok]
+        middle = [value for value, _, _ in values]
+        low = [value - lowest for value, lowest, _ in values]
+        high = [highest - value for value, _, highest in values]
+        drawn.extend(highest for _, _, highest in values)
         ticks.update((r['file_mb'], r['size']) for r in ok)
-        ax.errorbar(sizes, seconds, yerr=[low, high], label=LIBRARIES[library][2], linewidth=1.5,
-                    markersize=7, markeredgecolor="white", markeredgewidth=1.5, capsize=3,
+        ax.errorbar(sizes, middle, yerr=[low, high] if any(low + high) else None,
+                    label=LIBRARIES[library][2], linewidth=1.5, markersize=7,
+                    markeredgecolor="white", markeredgewidth=1.5, capsize=3,
                     ecolor=STYLES[library]['color'], **STYLES[library])
 
     ax.set_xscale("log")
@@ -438,8 +457,7 @@ def plot(results: list[dict], path: Path) -> None:
     ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1, 2, 5)))
     ax.yaxis.set_major_formatter(plain)
     ax.yaxis.set_minor_formatter(NullFormatter())
-    ax.set_title("Time to read every position (s, log scale), median of runs", loc="left",
-                 fontsize=11, color="#191919")
+    ax.set_title(PLOTS[kind][0], loc="left", fontsize=11, color="#191919")
     ax.set_xlabel("Dump (log scale by file size)", color="#666666")
     ax.grid(True, which="major", color="#e6e6e6", linewidth=0.8)
     ax.tick_params(colors="#666666", which="both")
@@ -462,7 +480,8 @@ def plot(results: list[dict], path: Path) -> None:
 def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Benchmark lammpsx against other LAMMPS readers")
     parser.add_argument("--sizes", nargs="+",
-        help="Dumps to run, by NAME of data/melt_NAME.lammpstrj (default: every one there).")
+        help="Dumps to run, by NAME of data/melt_NAME.lammpstrj, or all "
+             "(default: DEFAULT_SIZES, those there).")
     parser.add_argument("--libraries", nargs="+", default=list(LIBRARIES), choices=list(LIBRARIES),
         help="Libraries to run; the first is the reference for the agreement check.")
     parser.add_argument("--timeout", type=float, default=1800,
@@ -512,7 +531,15 @@ def main() -> None:
             raise SystemExit("--rounds must be at least 1")
 
         found = find_sizes()
-        names = args.sizes or list(found)
+        if args.sizes == ["all"]:
+            names = list(found)
+        elif args.sizes:
+            names = args.sizes
+        else:
+            names = [name for name in found if name in DEFAULT_SIZES]
+            skipped = [name for name in DEFAULT_SIZES if name not in found]
+            if skipped:
+                print(f"not made yet, skipped: {', '.join(skipped)}")
         unknown = [name for name in names if name not in found]
         if unknown:
             raise SystemExit(f"no data/melt_{unknown[0]}.lammpstrj; make it with `make {unknown[0]}`. "
@@ -541,10 +568,11 @@ def main() -> None:
         results_path.write_text(json.dumps({'meta': meta, 'results': results}, indent=2))
 
     (RESULTS_DIR / "benchmark.md").write_text(table(results, meta))
-    plot(results, RESULTS_DIR / "benchmark.png")
+    for kind in PLOTS:
+        plot(results, RESULTS_DIR / f"{kind}.png", kind)
     update_readme(RESULTS_DIR / "benchmark.md", README)
-    print(f"\nwrote {results_path}, benchmark.md and benchmark.png in {RESULTS_DIR}, "
-          f"and the table into {README.name}")
+    print(f"\nwrote {results_path}, benchmark.md, {', '.join(f'{kind}.png' for kind in PLOTS)} "
+          f"in {RESULTS_DIR}, and the table into {README.name}")
 
 if __name__ == "__main__":
     main()

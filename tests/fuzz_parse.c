@@ -1,6 +1,6 @@
 /*
-parse_f64 against strtod_l and parse_i64 against strtoll, bit for bit, each string read
-once alone and once with random bytes after it that must not change the result.
+parse_f64 against strtod_l and parse_i64 against strtoll, bit for bit. Each string is also
+read open, as in a row, with random bytes after it: the same as reading it to its separator.
 
     tests/fuzz_parse [count] [dump files...]
 */
@@ -46,13 +46,21 @@ static void report(const char* kind, const char* s, int ok, int ref_ok, const vo
            kind, s, ok, (unsigned long long) a, ref_ok, (unsigned long long) b);
 }
 
-/* Random bytes after s, mostly digits; returns where readable bytes end */
+/* Random bytes after s, mostly digits, half the time from a separator; returns where they end */
 static const char* with_tail(const char* s, size_t n, char* buf) {
-    static const char tail_bytes[] = "0123456789012345678901234567890123456789 .eE+-\n\t";
+    static const char tail_bytes[] = "0123456789012345678901234567890123456789 .eE+-\n\t\r";
+    static const char separators[] = " \t\r\n";
     memcpy(buf, s, n);
     int tail = below(17);
     for (int k = 0; k < tail; k++) buf[n + k] = tail_bytes[below((int) sizeof(tail_bytes) - 1)];
+    if (tail > 0 && below(2)) buf[n] = separators[below(4)];
     return buf + n + tail;
+}
+
+/* Where a row's token at s ends: its first space, tab, CR or newline */
+static const char* token_end(const char* s, const char* limit) {
+    while (s < limit && *s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') s++;
+    return s;
 }
 
 static void check_f64(const char* s) {
@@ -61,13 +69,16 @@ static void check_f64(const char* s) {
 
     int ok = parse_f64(s, s + n, &got);
 
+    // Open, as in a row: the same as the token from s to its first separator
     char buf[1100];
-    double got_tail = 0.0;
     if (n < 1000) {
         const char* limit = with_tail(s, n, buf);
-        int ok_tail = parse_f64_at(buf, buf + n, limit, &got_tail);
-        if (ok_tail != ok || (ok && memcmp(&got, &got_tail, sizeof(double)) != 0)) {
-            report("f64 with bytes after", s, ok_tail, ok, &got_tail, &got);
+        double got_open = 0.0, got_closed = 0.0;
+        int ok_open   = parse_f64_open(buf, limit, &got_open);
+        int ok_closed = parse_f64(buf, token_end(buf, limit), &got_closed);
+        if (ok_open != ok_closed
+            || (ok_open && memcmp(&got_open, &got_closed, sizeof(double)) != 0)) {
+            report("f64 open", s, ok_open, ok_closed, &got_open, &got_closed);
         }
     }
 
@@ -88,12 +99,13 @@ static void check_i64(const char* s) {
     int ok = parse_i64(s, s + n, &got);
 
     char buf[1100];
-    int64_t got_tail = 0;
     if (n < 1000) {
         const char* limit = with_tail(s, n, buf);
-        int ok_tail = parse_i64_at(buf, buf + n, limit, &got_tail);
-        if (ok_tail != ok || (ok && got != got_tail)) {
-            report("i64 with bytes after", s, ok_tail, ok, &got_tail, &got);
+        int64_t got_open = 0, got_closed = 0;
+        int ok_open   = parse_i64_open(buf, limit, &got_open);
+        int ok_closed = parse_i64(buf, token_end(buf, limit), &got_closed);
+        if (ok_open != ok_closed || (ok_open && got_open != got_closed)) {
+            report("i64 open", s, ok_open, ok_closed, &got_open, &got_closed);
         }
     }
 

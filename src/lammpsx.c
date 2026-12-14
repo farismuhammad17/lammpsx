@@ -11,7 +11,7 @@
 
 #include "lammpsx.h"
 
-#define INDEX_MAGIC     "LXINDEX1"
+#define INDEX_MAGIC     "LXINDEX2"     // 1.0 read general triclinic boxes wrongly
 #define INDEX_MIN_AGE   2       // Seconds unchanged before an index is saved
 
 typedef struct {
@@ -66,6 +66,8 @@ static const char* errors[] = {
     "invalid or duplicate column index",
     "a selected atom id is not in this frame",
     "a text value is longer than the space given for it",
+    "general triclinic boxes (BOX BOUNDS abc origin, from dump_modify triclinic/general) "
+    "are not supported",
 };
 
 __attribute__((constructor)) static void init_simd(void) {
@@ -80,7 +82,7 @@ int lx_simd(int enable) {
 }
 
 const char* lx_strerror(int err) {
-    if (err < 0 || err > LX_EMISSING) return "unknown error";
+    if (err < 0 || err >= (int) (sizeof(errors) / sizeof(errors[0]))) return "unknown error";
     return errors[err];
 }
 
@@ -187,6 +189,10 @@ static int build_index(lx_file* file) {
 
             if (starts_with(key, eol, "BOX BOUNDS")) {
                 frame.triclinic = line_has(key, eol, "xy");
+                if (line_has(key, eol, "abc")) {
+                    file->error_line = line;
+                    return LX_EBOX;
+                }
                 const char* q = value;
 
                 for (int k = 0; k < 3; k++) {
@@ -207,6 +213,11 @@ static int build_index(lx_file* file) {
                             return LX_EFORMAT;
                         }
                         token = token_end;
+                    }
+                    // More numbers than the header says is a box we don't know
+                    if (next_token(token, q_eol, &token_end)) {
+                        file->error_line = line;
+                        return LX_EFORMAT;
                     }
                     q = q_eol + 1;
                 }
@@ -683,14 +694,13 @@ static int read_rows(const lx_file* file, const lx_frame_t* frame, const action_
                      const convert_t* convert, int direct, void* out, int64_t* ids,
                      int64_t* error_line) {
     int64_t n = frame->n_atoms;
-    const char** starts = malloc((size_t) (total > 0 ? total : 1) * 2 * sizeof(*starts));
+    const char** starts = malloc((size_t) (total + SCAN_SLACK) * sizeof(*starts));
     uint64_t* placed = direct ? calloc((size_t) (n / 64 + 1), sizeof(uint64_t)) : NULL;
     if (!starts || (direct && !placed)) {
         free(starts);
         free(placed);
         return LX_ENOMEM;
     }
-    const char** ends = starts + (total > 0 ? total : 1);
 
     scanner_t sc;
     scanner_init(&sc, file->data + frame->atoms_offset, file->data + frame->end);
@@ -698,12 +708,12 @@ static int read_rows(const lx_file* file, const lx_frame_t* frame, const action_
 
     int err = LX_OK;
     for (int64_t r = 0; r < n && !err; r++) {
-        int count = scan_row(&sc, starts, ends, total);
+        int count = scan_row(&sc, starts, total);
         int64_t at = r;
 
         if (direct) {
             int64_t id;
-            if (count != total || !parse_i64_at(starts[id_col], ends[id_col], limit, &id)
+            if (count != total || !parse_i64_open(starts[id_col], limit, &id)
                 || id < 1 || id > n) {
                 err = GIVE_UP;
                 break;
@@ -723,15 +733,14 @@ static int read_rows(const lx_file* file, const lx_frame_t* frame, const action_
         int seen = count < total ? count : total;
 
         for (int a = 0; a < n_actions && actions[a].col < seen; a++) {
-            const char* token     = starts[actions[a].col];
-            const char* token_end = ends[actions[a].col];
+            const char* token = starts[actions[a].col];
             int k = actions[a].slot;
 
             if (k == ID_SLOT) {
-                if (!parse_i64_at(token, token_end, limit, &ids[r])) err = LX_EID;
+                if (!parse_i64_open(token, limit, &ids[r])) err = LX_EID;
             } else {
-                int ok = as_int ? parse_i64_at(token, token_end, limit, &int_row[k])
-                                : parse_f64_at(token, token_end, limit, &row[k]);
+                int ok = as_int ? parse_i64_open(token, limit, &int_row[k])
+                                : parse_f64_open(token, limit, &row[k]);
                 if (unlikely(!ok)) err = LX_EROW;
             }
         }
@@ -837,13 +846,12 @@ int lx_read_text(const lx_file* file, int64_t i, int32_t col, int sort, char* ou
 
     int by_id = sort && id_col >= 0;
     int64_t* ids = by_id ? malloc((size_t) (n > 0 ? n : 1) * sizeof(*ids)) : NULL;
-    const char** starts = malloc((size_t) (total > 0 ? total : 1) * 2 * sizeof(*starts));
+    const char** starts = malloc((size_t) (total + SCAN_SLACK) * sizeof(*starts));
     if (!starts || (by_id && !ids)) {
         free(ids);
         free(starts);
         return LX_ENOMEM;
     }
-    const char** ends = starts + (total > 0 ? total : 1);
 
     map_range(file, frame->atoms_offset, frame->end);
     scanner_t sc;
@@ -852,13 +860,13 @@ int lx_read_text(const lx_file* file, int64_t i, int32_t col, int sort, char* ou
 
     int err = LX_OK;
     for (int64_t r = 0; r < n && !err; r++) {
-        int count = scan_row(&sc, starts, ends, total);
+        int count = scan_row(&sc, starts, total);
         if (count != total) {
             err = LX_EROW;
-        } else if (by_id && !parse_i64_at(starts[id_col], ends[id_col], limit, &ids[r])) {
+        } else if (by_id && !parse_i64_open(starts[id_col], limit, &ids[r])) {
             err = LX_EID;
         } else {
-            int64_t length = ends[col] - starts[col];
+            int64_t length = find_end(starts[col], limit) - starts[col];
             if (length > *longest) *longest = length;
 
             char* slot = out + r * width;
@@ -894,12 +902,12 @@ static inline int64_t find_id(const int64_t* ids, int64_t n, int64_t id) {
 }
 
 /* 0 if a value does not parse or the row has the wrong number of tokens */
-static int parse_row(const char** starts, const char** ends, int count, const int32_t* wanted,
-                     int total, const char* limit, double* row) {
+static int parse_row(const char** starts, int count, const int32_t* wanted, int total,
+                     const char* limit, double* row) {
     int seen = count < total ? count : total;
     for (int j = 0; j < seen; j++) {
         int k = wanted[j];
-        if (k >= 0 && unlikely(!parse_f64_at(starts[j], ends[j], limit, &row[k]))) return 0;
+        if (k >= 0 && unlikely(!parse_f64_open(starts[j], limit, &row[k]))) return 0;
     }
     return count == total;
 }
@@ -926,14 +934,13 @@ static int read_ids(const lx_file* file, int64_t i, const int32_t* cols, int32_t
     if (!wanted) return err;
 
     char* found = calloc((size_t) (n_ids > 0 ? n_ids : 1), 1);
-    const char** starts = malloc((size_t) total * 2 * sizeof(*starts));
+    const char** starts = malloc((size_t) (total + SCAN_SLACK) * sizeof(*starts));
     if (!found || !starts) {
         free(found);
         free(starts);
         free(wanted);
         return LX_ENOMEM;
     }
-    const char** ends = starts + total;
 
     map_range(file, frame->atoms_offset, frame->end);
     scanner_t sc;
@@ -942,10 +949,10 @@ static int read_ids(const lx_file* file, int64_t i, const int32_t* cols, int32_t
     int64_t n_found = 0;
 
     for (int64_t r = 0; r < frame->n_atoms && !err; r++) {
-        int count = scan_row(&sc, starts, ends, total);
+        int count = scan_row(&sc, starts, total);
         int64_t id;
 
-        if (count <= id_col || !parse_i64_at(starts[id_col], ends[id_col], limit, &id)) {
+        if (count <= id_col || !parse_i64_open(starts[id_col], limit, &id)) {
             err = LX_EID;
         } else {
             int64_t s = find_id(ids, n_ids, id);
@@ -954,7 +961,7 @@ static int read_ids(const lx_file* file, int64_t i, const int32_t* cols, int32_t
                 double* row = convert ? parsed : out + s * n_cols;
 
                 if (found[s]) err = LX_EID;
-                else if (!parse_row(starts, ends, count, wanted, total, limit, row)) err = LX_EROW;
+                else if (!parse_row(starts, count, wanted, total, limit, row)) err = LX_EROW;
                 else if (convert) real_position(parsed, convert, out + s * 3);
 
                 found[s] = 1;
