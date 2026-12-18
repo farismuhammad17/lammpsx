@@ -1,5 +1,8 @@
+# Copyright (c) 2026 Faris Muhammad
+# SPDX-License-Identifier: MIT
+
 """
-Open a dump, look at the atoms, walk through the frames. Swap lammpsx.Universe for
+Open a dump, look at the atoms, walk through the frames. Swap trajet.Universe for
 mda.Universe and the same lines run in MDAnalysis.
 
     python3 examples/quickstart.py [10mb | 50mb | 100mb | 500mb | 1gb]
@@ -8,7 +11,7 @@ mda.Universe and the same lines run in MDAnalysis.
 import sys
 from pathlib import Path
 
-import lammpsx
+import trajet
 
 SIZE = sys.argv[1] if len(sys.argv) > 1 else "10mb"
 DUMP = Path(__file__).resolve().parent.parent / "benchmark" / "data" / f"melt_{SIZE}.lammpstrj"
@@ -16,7 +19,7 @@ DUMP = Path(__file__).resolve().parent.parent / "benchmark" / "data" / f"melt_{S
 if not DUMP.exists():
     sys.exit(f"{DUMP} not found; run `make {SIZE}` in benchmark/ first")
 
-u = lammpsx.Universe(DUMP)
+u = trajet.Universe(DUMP)
 print(u)
 print(u.trajectory)
 

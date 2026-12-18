@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Faris Muhammad
+# SPDX-License-Identifier: MIT
+
 """
 Radial distribution function g(r) of the LJ liquid over a few frames; the first peak sits
 near r = 1.1 sigma. A sample of reference atoms is measured against every atom, with minimum
@@ -11,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-import lammpsx
+import trajet
 
 SIZE = sys.argv[1] if len(sys.argv) > 1 else "10mb"
 DUMP = Path(__file__).resolve().parent.parent / "benchmark" / "data" / f"melt_{SIZE}.lammpstrj"
@@ -37,7 +40,7 @@ def pair_histogram(reference: np.ndarray, positions: np.ndarray, box: np.ndarray
 
     return counts
 
-u = lammpsx.Universe(DUMP)
+u = trajet.Universe(DUMP)
 rng = np.random.default_rng(0)
 edges = np.linspace(0.0, R_MAX, N_BINS + 1)
 counts = np.zeros(N_BINS)

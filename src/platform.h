@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Faris Muhammad
+// SPDX-License-Identifier: MIT
+
 #ifndef PLATFORM_H
 #define PLATFORM_H
 
@@ -8,6 +11,9 @@
 #include <stdlib.h>
 
 #ifdef _WIN32
+    #ifndef _WIN32_WINNT
+        #define _WIN32_WINNT    0x0A00      // Windows 10, for PrefetchVirtualMemory
+    #endif
     #ifndef WIN32_LEAN_AND_MEAN
         #define WIN32_LEAN_AND_MEAN
     #endif
@@ -16,17 +22,30 @@
 #else
     #include <fcntl.h>
     #include <sys/mman.h>
+    #include <pthread.h>
     #include <sys/stat.h>
     #include <unistd.h>
 #endif
 
-#include "lammpsx.h"
+#include "trajet.h"
 
 typedef struct {
     int64_t size;
     int64_t mtime_sec;
     int64_t mtime_nsec;
 } file_stamp_t;
+
+/* One function call on its own thread; run() inline if the thread can't start */
+typedef struct {
+    void  (*run)(void*);
+    void*   arg;
+    int     started;
+#ifdef _WIN32
+    HANDLE  handle;
+#else
+    pthread_t handle;
+#endif
+} task_t;
 
 #ifdef _WIN32
 
@@ -50,14 +69,14 @@ static int64_t page_size(void) {
 }
 
 /*
-Maps the file read-only; NULL with *err LX_OK for an empty file. Windows refuses to
+Maps the file read-only; NULL with *err TJ_OK for an empty file. Windows refuses to
 truncate or overwrite it until it is unmapped.
 */
 static const char* map_file(const char* path, file_stamp_t* stamp, int* err) {
-    *err = LX_OK;
+    *err = TJ_OK;
     wchar_t* wide = wide_path(path);
     if (!wide) {
-        *err = LX_EOPEN;
+        *err = TJ_EOPEN;
         return NULL;
     }
 
@@ -66,14 +85,14 @@ static const char* map_file(const char* path, file_stamp_t* stamp, int* err) {
                                 OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     free(wide);
     if (handle == INVALID_HANDLE_VALUE) {
-        *err = LX_EOPEN;
+        *err = TJ_EOPEN;
         return NULL;
     }
 
     BY_HANDLE_FILE_INFORMATION info;
     if (!GetFileInformationByHandle(handle, &info)) {
         CloseHandle(handle);
-        *err = LX_EOPEN;
+        *err = TJ_EOPEN;
         return NULL;
     }
 
@@ -92,13 +111,13 @@ static const char* map_file(const char* path, file_stamp_t* stamp, int* err) {
     HANDLE mapping = CreateFileMappingW(handle, NULL, PAGE_READONLY, 0, 0, NULL);
     CloseHandle(handle);
     if (!mapping) {
-        *err = LX_EMAP;
+        *err = TJ_EMAP;
         return NULL;
     }
 
     const char* data = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
     CloseHandle(mapping);
-    if (!data) *err = LX_EMAP;
+    if (!data) *err = TJ_EMAP;
     return data;
 }
 
@@ -112,10 +131,14 @@ static void drop_pages(const char* start, int64_t n) {
     VirtualUnlock((void*) start, (SIZE_T) n);
 }
 
+/* Reads the pages into memory in large reads, so the faults on them are soft */
 static void fetch_pages(const char* start, int64_t n) {
-    (void) start;
-    (void) n;
+    WIN32_MEMORY_RANGE_ENTRY range = {(void*) start, (SIZE_T) n};
+    PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
 }
+
+// Faulting a page back in costs more on Windows than keeping it, so the index pass keeps them
+#define DROP_INDEXED_PAGES  0
 
 static FILE* open_stream(const char* path, const char* mode) {
     wchar_t* wide = wide_path(path);
@@ -152,6 +175,23 @@ static long process_id(void) {
     return (long) GetCurrentProcessId();
 }
 
+static DWORD WINAPI task_main(LPVOID task) {
+    ((task_t*) task)->run(((task_t*) task)->arg);
+    return 0;
+}
+
+static void start_task(task_t* task) {
+    task->handle  = CreateThread(NULL, 0, task_main, task, 0, NULL);
+    task->started = task->handle != NULL;
+    if (!task->started) task->run(task->arg);
+}
+
+static void wait_task(task_t* task) {
+    if (!task->started) return;
+    WaitForSingleObject(task->handle, INFINITE);
+    CloseHandle(task->handle);
+}
+
 #else
 
 static int64_t page_size(void) {
@@ -160,17 +200,17 @@ static int64_t page_size(void) {
 }
 
 static const char* map_file(const char* path, file_stamp_t* stamp, int* err) {
-    *err = LX_OK;
+    *err = TJ_OK;
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
-        *err = LX_EOPEN;
+        *err = TJ_EOPEN;
         return NULL;
     }
 
     struct stat st;
     if (fstat(fd, &st) != 0) {
         close(fd);
-        *err = LX_EOPEN;
+        *err = TJ_EOPEN;
         return NULL;
     }
 
@@ -191,7 +231,7 @@ static const char* map_file(const char* path, file_stamp_t* stamp, int* err) {
     void* map = mmap(NULL, (size_t) stamp->size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (map == MAP_FAILED) {
-        *err = LX_EMAP;
+        *err = TJ_EMAP;
         return NULL;
     }
     madvise(map, (size_t) stamp->size, MADV_SEQUENTIAL);
@@ -205,6 +245,8 @@ static void unmap_file(const char* data, int64_t size) {
 static void drop_pages(const char* start, int64_t n) {
     madvise((void*) start, (size_t) n, MADV_DONTNEED);
 }
+
+#define DROP_INDEXED_PAGES  1
 
 /* Linux 5.14+ */
 static void fetch_pages(const char* start, int64_t n) {
@@ -233,6 +275,20 @@ static void remove_file(const char* path) {
 
 static long process_id(void) {
     return (long) getpid();
+}
+
+static void* task_main(void* task) {
+    ((task_t*) task)->run(((task_t*) task)->arg);
+    return NULL;
+}
+
+static void start_task(task_t* task) {
+    task->started = pthread_create(&task->handle, NULL, task_main, task) == 0;
+    if (!task->started) task->run(task->arg);
+}
+
+static void wait_task(task_t* task) {
+    if (task->started) pthread_join(task->handle, NULL);
 }
 
 #endif

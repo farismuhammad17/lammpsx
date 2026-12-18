@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Faris Muhammad
+# SPDX-License-Identifier: MIT
+
 """
 LAMMPS melt settings for a dump of a given size, for the Makefile.
 

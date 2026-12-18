@@ -65,13 +65,13 @@ jobs:
       - run: ls -l dist
       - name: Draft release of the version in the code
         run: |
-          tag="v$(sed -n 's/^__version__ = "\(.*\)"/\1/p' lammpsx/__init__.py)"
+          tag="v$(sed -n 's/^__version__ = "\(.*\)"/\1/p' trajet/__init__.py)"
           found=$(gh api "repos/$REPO/releases" --paginate \
                   --jq ".[] | select(.tag_name == \"$tag\") | \"\(.id) \(.draft)\"")
           if [ -n "$found" ]; then
             set -- $found
             if [ "$2" != "true" ]; then
-              echo "$tag is already released: raise __version__ in lammpsx/__init__.py"
+              echo "$tag is already released: raise __version__ in trajet/__init__.py"
               exit 1
             fi
             echo "replacing the earlier draft of $tag"

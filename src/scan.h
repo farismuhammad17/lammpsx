@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Faris Muhammad
+// SPDX-License-Identifier: MIT
+
 #ifndef SCAN_H
 #define SCAN_H
 
@@ -11,13 +14,20 @@ bits; GCC vector extensions give NEON on arm64 and SSE2 on x86-64, so no run-tim
 Both give only where tokens start; the parsers find where they end.
 */
 
-#if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    #define LX_HAVE_SIMD    1
+// clang on Windows has the GNU extensions but no __GNUC__
+#if (defined(__GNUC__) || defined(__clang__)) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    #define TJ_HAVE_SIMD    1
 #else
-    #define LX_HAVE_SIMD    0
+    #define TJ_HAVE_SIMD    0
 #endif
 
 #define BLOCK           64
+
+#if TJ_HAVE_SIMD && defined(__SSE2__)
+    #include <emmintrin.h>
+#elif TJ_HAVE_SIMD && defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+    #include <arm_neon.h>
+#endif
 #define SCAN_SLACK      8   // Slots past cap the SIMD scanner may write
 
 static inline const char* line_end(const char* p, const char* end) {
@@ -81,36 +91,64 @@ static inline void classify_scalar(const char* p, uint64_t* sep, uint64_t* newli
     *newline = n;
 }
 
-#if LX_HAVE_SIMD
+#if TJ_HAVE_SIMD
 
 typedef uint8_t v16u_t __attribute__((vector_size(16)));
 typedef int8_t  v16s_t __attribute__((vector_size(16)));
 
-/* High bit of every byte, gathered by one multiply per half */
-static inline uint64_t movemask(v16s_t m) {
-    uint64_t lo, hi;
-    memcpy(&lo, &m, 8);
-    memcpy(&hi, (const char*) &m + 8, 8);
+/*
+One bit per byte of four compares (bytes 0 or -1), in byte order: SSE2's movemask, or on
+arm64 bit weights summed by pairwise adds; elsewhere one multiply per 8 bytes gathers them.
+*/
+#if defined(__SSE2__)
 
-    lo = ((lo & 0x8080808080808080ULL) * 0x0002040810204081ULL) >> 56;
-    hi = ((hi & 0x8080808080808080ULL) * 0x0002040810204081ULL) >> 56;
-    return lo | (hi << 8);
+static inline uint64_t mask64(const v16s_t m[4]) {
+    uint64_t bits = 0;
+    for (int k = 0; k < 4; k++) {
+        bits |= (uint64_t) (uint16_t) _mm_movemask_epi8((__m128i) m[k]) << (16 * k);
+    }
+    return bits;
 }
 
+#elif defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+
+static inline uint64_t mask64(const v16s_t m[4]) {
+    const uint8x16_t weight = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    uint8x16_t a = vandq_u8((uint8x16_t) m[0], weight);
+    uint8x16_t b = vandq_u8((uint8x16_t) m[1], weight);
+    uint8x16_t c = vandq_u8((uint8x16_t) m[2], weight);
+    uint8x16_t d = vandq_u8((uint8x16_t) m[3], weight);
+
+    uint8x16_t sum = vpaddq_u8(vpaddq_u8(a, b), vpaddq_u8(c, d));
+    sum = vpaddq_u8(sum, sum);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(sum), 0);
+}
+
+#else
+
+static inline uint64_t mask64(const v16s_t m[4]) {
+    uint64_t bits = 0;
+    for (int k = 0; k < 8; k++) {
+        uint64_t half;
+        memcpy(&half, (const char*) m + 8 * k, 8);
+        bits |= ((half & 0x8080808080808080ULL) * 0x0002040810204081ULL) >> 56 << (8 * k);
+    }
+    return bits;
+}
+
+#endif
+
 static inline void classify(const char* p, uint64_t* sep, uint64_t* newline) {
-    uint64_t s = 0, n = 0;
+    v16s_t is_newline[4], is_sep[4];
     for (int k = 0; k < BLOCK / 16; k++) {
         v16u_t x;
         memcpy(&x, p + 16 * k, 16);
 
-        v16s_t is_newline = (v16s_t) (x == '\n');
-        v16s_t is_space   = (v16s_t) ((x == ' ') | (x == '\t') | (x == '\r'));
-
-        n |= movemask(is_newline) << (16 * k);
-        s |= movemask(is_newline | is_space) << (16 * k);
+        is_newline[k] = (v16s_t) (x == '\n');
+        is_sep[k]     = is_newline[k] | (v16s_t) ((x == ' ') | (x == '\t') | (x == '\r'));
     }
-    *sep     = s;
-    *newline = n;
+    *sep     = mask64(is_sep);
+    *newline = mask64(is_newline);
 }
 
 #else
@@ -205,29 +243,72 @@ static const char* skip_lines_scalar(const char* p, const char* end, int64_t n, 
     return p;
 }
 
-#if LX_HAVE_SIMD
+#if TJ_HAVE_SIMD
 
 static inline uint64_t newline_bits(const char* p) {
-    uint64_t n = 0;
+    v16s_t is_newline[4];
     for (int k = 0; k < BLOCK / 16; k++) {
         v16u_t x;
         memcpy(&x, p + 16 * k, 16);
-        n |= movemask((v16s_t) (x == '\n')) << (16 * k);
+        is_newline[k] = (v16s_t) (x == '\n');
     }
-    return n;
+    return mask64(is_newline);
 }
 
-/* Whole blocks counted by popcount; only the block with the n-th newline is searched */
+#define SPAN            (4 * BLOCK)     // Bytes skip_lines counts in one go
+
+/*
+Newlines in the SPAN bytes at p, with no bitmask: a compare is -1 in every newline's lane,
+so 16 of them added make each lane minus its count (at most 16), and the lanes add up.
+*/
+static inline int64_t newline_count(const char* p) {
+    v16s_t sum = {0};
+    for (int k = 0; k < SPAN / 16; k++) {
+        v16u_t x;
+        memcpy(&x, p + 16 * k, 16);
+        sum += (v16s_t) (x == '\n');
+    }
+
+    v16s_t count = -sum;
+    uint64_t lo, hi;
+    memcpy(&lo, &count, 8);
+    memcpy(&hi, (const char*) &count + 8, 8);
+
+    uint64_t s = lo + hi;                                                   // 8 lanes, 32 at most
+    s = (s & 0x00FF00FF00FF00FFULL) + ((s >> 8) & 0x00FF00FF00FF00FFULL);   // 4 lanes, 64 at most
+    s += s >> 16;
+    s += s >> 32;
+    return (int64_t) (s & 0xFFFF);
+}
+
+/*
+Spans are counted until the one with the n-th newline, which is searched a block at a time.
+Running out of whole blocks, the scalar reference finishes; with no newline there, the end is
+just after the last newline seen.
+*/
 static const char* skip_lines_simd(const char* p, const char* end, int64_t n, int64_t* found) {
     const char* after_last = p;
+    const char* last_span  = NULL;  // Holds the last newline seen, when no block since has one
     int64_t k = 0;
+
+    while (k < n && end - p >= SPAN) {
+        int64_t count = newline_count(p);
+        if (k + count >= n) break;
+
+        if (count) last_span = p;
+        k += count;
+        p += SPAN;
+    }
 
     while (k < n && end - p >= BLOCK) {
         uint64_t bits = newline_bits(p);
         int64_t count = __builtin_popcountll(bits);
 
         if (k + count < n) {
-            if (count) after_last = p + BLOCK - __builtin_clzll(bits);
+            if (count) {
+                after_last = p + BLOCK - __builtin_clzll(bits);
+                last_span  = NULL;
+            }
             k += count;
             p += BLOCK;
             continue;
@@ -241,12 +322,21 @@ static const char* skip_lines_simd(const char* p, const char* end, int64_t n, in
     int64_t rest = 0;
     const char* q = (k < n) ? skip_lines_scalar(p, end, n - k, &rest) : p;
     *found = k + rest;
-    return rest ? q : after_last;
+    if (rest) return q;
+
+    for (int b = SPAN / BLOCK - 1; last_span && b >= 0; b--) {
+        uint64_t bits = newline_bits(last_span + b * BLOCK);
+        if (bits) {
+            after_last = last_span + b * BLOCK + BLOCK - __builtin_clzll(bits);
+            break;
+        }
+    }
+    return after_last;
 }
 
 #endif
 
-static int simd_enabled = LX_HAVE_SIMD;
+static int simd_enabled = TJ_HAVE_SIMD;
 
 static void scanner_init(scanner_t* sc, const char* p, const char* end) {
     memset(sc, 0, sizeof(*sc));
@@ -257,14 +347,76 @@ static void scanner_init(scanner_t* sc, const char* p, const char* end) {
 }
 
 static inline const char* skip_lines(const char* p, const char* end, int64_t n, int64_t* found) {
-#if LX_HAVE_SIMD
+#if TJ_HAVE_SIMD
     if (simd_enabled) return skip_lines_simd(p, end, n, found);
 #endif
     return skip_lines_scalar(p, end, n, found);
 }
 
+/* Newlines in [p, end) */
+static int64_t count_lines(const char* p, const char* end) {
+    int64_t n = 0;
+#if TJ_HAVE_SIMD
+    if (simd_enabled) {
+        for (; end - p >= SPAN; p += SPAN) n += newline_count(p);
+    }
+#endif
+    while (p < end) {
+        const char* newline = memchr(p, '\n', (size_t) (end - p));
+        if (!newline) break;
+        p = newline + 1;
+        n++;
+    }
+    return n;
+}
+
+/*
+skip_lines, given counts[b], the newlines in bytes [b * block, (b + 1) * block) after base.
+Whole blocks are stepped over by their counts, and only the block with the n-th newline is
+searched. Running out, the end is found again in the stretch with the last newline.
+*/
+static const char* skip_lines_counted(const char* base, const int64_t* counts, int64_t block,
+                                      const char* p, const char* end, int64_t n,
+                                      int64_t* found) {
+    const char* start = p;
+    const char* last  = NULL;   // Last stretch stepped over that held a newline
+    int64_t last_k = 0;         // Newlines before it
+    int64_t k = 0;
+    int64_t b = (p - base) / block;
+
+    while (p < end) {
+        const char* next = base + (b + 1) * block;
+        if (next > end) next = end;
+
+        int64_t count = (p == base + b * block && next - p == block) ? counts[b]
+                                                                    : count_lines(p, next);
+        if (k + count >= n) {
+            int64_t rest;
+            const char* q = skip_lines(p, end, n - k, &rest);
+            *found = k + rest;
+            return q;
+        }
+        if (count) {
+            last   = p;
+            last_k = k;
+        }
+        k += count;
+        p = next;
+        b++;
+    }
+
+    if (!last) {
+        *found = 0;
+        return start;
+    }
+    int64_t rest;
+    const char* q = skip_lines(last, end, n - last_k, &rest);
+    *found = last_k + rest;
+    return q;
+}
+
 static inline int scan_row(scanner_t* sc, const char** starts, int cap) {
-#if LX_HAVE_SIMD
+#if TJ_HAVE_SIMD
     if (sc->simd) return scan_row_simd(sc, starts, cap);
 #endif
     return scan_row_scalar(sc, starts, cap);

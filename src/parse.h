@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Faris Muhammad
+// SPDX-License-Identifier: MIT
+
 #ifndef PARSE_H
 #define PARSE_H
 
@@ -16,13 +19,13 @@
 
 // strtod_l on POSIX, _strtod_l on Windows
 #ifdef _WIN32
-    typedef _locale_t lx_locale_t;
-    #define LX_C_LOCALE()                   _create_locale(LC_ALL, "C")
-    #define LX_STRTOD_L(text, end, locale)  _strtod_l(text, end, locale)
+    typedef _locale_t tj_locale_t;
+    #define TJ_C_LOCALE()                   _create_locale(LC_ALL, "C")
+    #define TJ_STRTOD_L(text, end, locale)  _strtod_l(text, end, locale)
 #else
-    typedef locale_t lx_locale_t;
-    #define LX_C_LOCALE()                   newlocale(LC_ALL_MASK, "C", (locale_t) 0)
-    #define LX_STRTOD_L(text, end, locale)  strtod_l(text, end, locale)
+    typedef locale_t tj_locale_t;
+    #define TJ_C_LOCALE()                   newlocale(LC_ALL_MASK, "C", (locale_t) 0)
+    #define TJ_STRTOD_L(text, end, locale)  strtod_l(text, end, locale)
 #endif
 
 #define likely(x)       __builtin_expect(!!(x), 1)
@@ -30,10 +33,11 @@
 #define RARE_FUNC       __attribute__((cold, noinline))
 #define ALWAYS_INLINE   inline __attribute__((always_inline))
 
-#if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    #define LX_HAVE_SWAR    1
+// clang on Windows has the GNU extensions but no __GNUC__
+#if (defined(__GNUC__) || defined(__clang__)) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    #define TJ_HAVE_SWAR    1
 #else
-    #define LX_HAVE_SWAR    0
+    #define TJ_HAVE_SWAR    0
 #endif
 
 #define MAX_DIGITS      19              // Significant digits a uint64_t always holds
@@ -46,10 +50,10 @@ static const double pow10_exact[MAX_POW10 + 1] = {
 };
 
 // "C" locale, so '.' is the decimal point whatever the process locale
-static lx_locale_t c_locale;
+static tj_locale_t c_locale;
 
 __attribute__((constructor)) static void init_c_locale(void) {
-    c_locale = LX_C_LOCALE();
+    c_locale = TJ_C_LOCALE();
 }
 
 static const uint64_t pow10_u64[9] = {
@@ -77,7 +81,7 @@ static inline int at_end(const char* p, const char* stop, int open) {
     return p == stop || (open && is_sep(*p));
 }
 
-#if LX_HAVE_SWAR
+#if TJ_HAVE_SWAR
 
 /*
 Digits at the start of the 8 bytes at p, at most max, and their value. Reads all 8 bytes.
@@ -119,7 +123,7 @@ static inline int64_t read_digits(const char** pp, const char* token_end, const 
     int d = *digits;
 
     while (p < token_end) {
-#if LX_HAVE_SWAR
+#if TJ_HAVE_SWAR
         if ((m != 0 || *p != '0') && limit - p >= 8) {
             uint64_t chunk;
             int run = digit_run(p, token_end - p, &chunk);
@@ -161,7 +165,7 @@ static RARE_FUNC int parse_f64_slow(const char* token, const char* token_end, do
     buf[n] = 0;
 
     char* stop;
-    *value = c_locale ? LX_STRTOD_L(buf, &stop, c_locale) : strtod(buf, &stop);
+    *value = c_locale ? TJ_STRTOD_L(buf, &stop, c_locale) : strtod(buf, &stop);
     int ok = (stop == buf + n);
 
     if (buf != small) free(buf);
@@ -176,15 +180,15 @@ static RARE_FUNC int parse_f64_rare(const char* token, const char* stop, int ope
 
 #if defined(__SIZEOF_INT128__)
 
-#define LX_HAVE_EISEL_LEMIRE    1
+#define TJ_HAVE_EISEL_LEMIRE    1
 
 #include "pow5.h"
 
 typedef unsigned __int128 u128_t;
 
 // Lets tests/fuzz_parse.c count decisions
-#ifndef LX_EISEL_LEMIRE_SEEN
-    #define LX_EISEL_LEMIRE_SEEN(decided)
+#ifndef TJ_EISEL_LEMIRE_SEEN
+    #define TJ_EISEL_LEMIRE_SEEN(decided)
 #endif
 
 /*
@@ -222,10 +226,10 @@ static inline int eisel_lemire(uint64_t w, int64_t q, int negative, double* valu
         if (second_high > low) high++;
     }
     if (unlikely(low == 0xFFFFFFFFFFFFFFFFULL && (q < -27 || q > 55))) {
-        LX_EISEL_LEMIRE_SEEN(0);
+        TJ_EISEL_LEMIRE_SEEN(0);
         return 0;
     }
-    LX_EISEL_LEMIRE_SEEN(1);
+    TJ_EISEL_LEMIRE_SEEN(1);
 
     int upperbit = (int) (high >> 63);
     int shift = upperbit + 64 - 52 - 3;
@@ -272,7 +276,7 @@ static inline int eisel_lemire(uint64_t w, int64_t q, int negative, double* valu
 }
 
 #else
-    #define LX_HAVE_EISEL_LEMIRE    0
+    #define TJ_HAVE_EISEL_LEMIRE    0
 #endif
 
 /*
@@ -331,7 +335,7 @@ static ALWAYS_INLINE int parse_f64_to(const char* token, const char* stop, int o
         return 1;
     }
     if (unlikely(mantissa > MAX_EXACT || exponent < -MAX_POW10 || exponent > MAX_POW10)) {
-#if LX_HAVE_EISEL_LEMIRE
+#if TJ_HAVE_EISEL_LEMIRE
         if (eisel_lemire(mantissa, exponent, negative, value)) return 1;
 #endif
         return parse_f64_rare(token, stop, open, value);
@@ -366,7 +370,7 @@ static ALWAYS_INLINE int parse_i64_to(const char* token, const char* stop, int o
     const char* first = p;
     uint64_t v = 0;
     while (p < stop) {
-#if LX_HAVE_SWAR
+#if TJ_HAVE_SWAR
         if (stop - p >= 8) {
             uint64_t chunk;
             int run = digit_run(p, stop - p, &chunk);

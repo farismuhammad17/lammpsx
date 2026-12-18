@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Faris Muhammad
+// SPDX-License-Identifier: MIT
+
 /*
 The SIMD row scanner against the scalar one: same rows, token starts and skip_lines results.
 Each buffer ends right before an unreadable page, so any overread crashes.
@@ -120,7 +123,10 @@ static void check_skip(const char* p, size_t len) {
     int64_t lines = 0;
     for (size_t k = 0; k < len; k++) lines += (p[k] == '\n');
 
-    for (int64_t n = 0; n <= lines + 2; n += 1 + (lines > 40 ? below(4) : 0)) {
+    // Every count for a few lines; for many, the last few and 40 at random
+    int64_t tries = lines <= 40 ? lines + 3 : 45;
+    for (int64_t t = 0; t < tries; t++) {
+        int64_t n = lines <= 40 ? t : t < 5 ? lines - 2 + t : below((int) lines + 3);
         int64_t found_a, found_b;
         const char* a = skip_lines_scalar(p, p + len, n, &found_a);
         const char* b = skip_lines_simd(p, p + len, n, &found_b);
@@ -129,6 +135,42 @@ static void check_skip(const char* p, size_t len) {
             return;
         }
     }
+}
+
+/* count_lines, and skip_lines stepping over blocks of a random size from a random start */
+static void check_counted(const char* p, size_t len) {
+    int64_t block = 1 + below(below(2) ? 64 : 2048);
+    int64_t n_blocks = (int64_t) len / block + 1;
+    int64_t* counts = malloc((size_t) n_blocks * sizeof(int64_t));
+    if (!counts) return;
+
+    for (int64_t b = 0; b < n_blocks; b++) {
+        int64_t lo = b * block, hi = lo + block < (int64_t) len ? lo + block : (int64_t) len;
+        counts[b] = 0;
+        for (int64_t k = lo; k < hi; k++) counts[b] += (p[k] == '\n');
+    }
+
+    for (int t = 0; t < 12; t++) {
+        size_t from = len ? (size_t) below((int) len + 1) : 0;
+        size_t to   = from + (len > from ? (size_t) below((int) (len - from) + 1) : 0);
+        int64_t lines = 0;
+        for (size_t k = from; k < to; k++) lines += (p[k] == '\n');
+        if (count_lines(p + from, p + to) != lines) {
+            report("count_lines", p, len, (int64_t) from);
+            break;
+        }
+
+        int64_t n = below(4) ? below((int) lines + 3) : lines - 1 + below(3);
+        if (n < 0) n = 0;
+        int64_t found_a, found_b;
+        const char* a = skip_lines_scalar(p + from, p + to, n, &found_a);
+        const char* b = skip_lines_counted(p, counts, block, p + from, p + to, n, &found_b);
+        if (a != b || found_a != found_b) {
+            report("skip_lines_counted", p, len, n);
+            break;
+        }
+    }
+    free(counts);
 }
 
 static void check_classify(const char* p) {
@@ -142,7 +184,7 @@ static void check_classify(const char* p) {
 int main(int argc, char** argv) {
     int64_t count = argc > 1 ? atoll(argv[1]) : 2000000;
 
-    if (!LX_HAVE_SIMD) {
+    if (!TJ_HAVE_SIMD) {
         printf("no SIMD scanner in this build, nothing to compare\n");
         return 0;
     }
@@ -169,9 +211,14 @@ int main(int argc, char** argv) {
         char* p = guard - len - (below(2) ? 0 : (size_t) below(BLOCK));
         for (char* q = p + len; q < guard; q++) *q = random_byte(0);
 
-        int style = below(4);
+        // 4 and 5 fill skip_lines' byte lanes: mostly newlines, then nothing else
+        int style = below(6);
         if (style == 3) {
             dump_like(p, len);
+        } else if (style == 4) {
+            for (size_t k = 0; k < len; k++) p[k] = below(16) ? '\n' : random_byte(0);
+        } else if (style == 5) {
+            memset(p, '\n', len);
         } else {
             for (size_t k = 0; k < len; k++) p[k] = random_byte(style);
         }
@@ -179,6 +226,7 @@ int main(int argc, char** argv) {
 
         check_buffer(p, len);
         check_skip(p, len);
+        check_counted(p, len);
 
         if (i % 4 == 0) {
             char block[BLOCK];

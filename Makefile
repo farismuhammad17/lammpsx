@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Faris Muhammad
+# SPDX-License-Identifier: MIT
+
 CC      ?= gcc
 CFLAGS  ?= -O3 -Wall -Wextra -std=c11 -fPIC -fvisibility=hidden
 # A fused multiply-add would round differently from LAMMPS
@@ -8,28 +11,28 @@ endif
 
 PYTHON       ?= python3
 PROFILE_SIZE ?= 1gb
-PROFILE_LIB  ?= lammpsx-1
+PROFILE_LIB  ?= trajet-1
 PROFILE_DUMP := benchmark/data/melt_$(PROFILE_SIZE).lammpstrj
 PROFILE_DIR  := benchmark/profile
-PROFILE_OUT  := /tmp/lammpsx_profile.npy
+PROFILE_OUT  := /tmp/trajet_profile.npy
 
 UNAME   := $(shell uname)
 
 ifeq ($(UNAME),Darwin)
-	LIB     := lammpsx/_lammpsx.dylib
-	LDFLAGS := -dynamiclib
+	LIB     := trajet/_trajet.dylib
+	LDFLAGS := -dynamiclib -pthread
 else ifneq ($(filter MINGW% MSYS% CYGWIN%,$(UNAME)),)
-	LIB     := lammpsx/_lammpsx.dll
+	LIB     := trajet/_trajet.dll
 	LDFLAGS := -shared
 else
-	LIB     := lammpsx/_lammpsx.so
-	LDFLAGS := -shared
+	LIB     := trajet/_trajet.so
+	LDFLAGS := -shared -pthread
 endif
 
 all: $(LIB)
 
-$(LIB): src/lammpsx.c src/lammpsx.h src/parse.h src/platform.h src/pow5.h src/scan.h
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/lammpsx.c
+$(LIB): src/trajet.c src/trajet.h src/parse.h src/platform.h src/pow5.h src/scan.h
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ src/trajet.c
 
 # This CPU only; make -B goes back to portable
 native:
@@ -57,7 +60,7 @@ benchmark: $(LIB)
 
 profile:
 	@mkdir -p $(PROFILE_DIR)
-	$(CC) $(CFLAGS) -g -fno-inline -fno-omit-frame-pointer $(LDFLAGS) -o $(LIB) src/lammpsx.c
+	$(CC) $(CFLAGS) -g -fno-inline -fno-omit-frame-pointer $(LDFLAGS) -o $(LIB) src/trajet.c
 	perf record -g -o $(PROFILE_DIR)/perf.data -- \
 		$(PYTHON) benchmark/benchmark.py --worker $(PROFILE_LIB) $(PROFILE_DUMP) $(PROFILE_OUT)
 	perf report -i $(PROFILE_DIR)/perf.data --no-children -g none --stdio --percent-limit 0.5 \
@@ -66,9 +69,25 @@ profile:
 	$(MAKE) -B $(LIB)
 	@echo "wrote $(PROFILE_DIR)/profile.txt"
 
+# IPB = Instructions per byte
+# Finds the instructions per byte when executing trajet-1 on the 1 GB dump
+IPB_DUMP  ?= benchmark/data/melt_1gb.lammpstrj
+IPB_SMALL ?= benchmark/data/melt_10mb.lammpstrj
+IPB_LIB   ?= trajet-1
+
+count = OPENBLAS_NUM_THREADS=1 perf stat -x, -e instructions:u -- \
+	$(PYTHON) benchmark/benchmark.py --worker $(IPB_LIB) $(1) - 2>&1 >/dev/null | \
+	awk -F, '/instructions/ {print $$1}'
+
+ipb:
+	@big=$$($(call count,$(IPB_DUMP))); small=$$($(call count,$(IPB_SMALL))); \
+	bytes=$$(( $$(stat -c %s $(IPB_DUMP)) - $$(stat -c %s $(IPB_SMALL)) )); \
+	awk -v i=$$((big - small)) -v b=$$bytes \
+		'BEGIN { printf "%.2f instructions per byte\n", i / b }'
+
 clean:
-	rm -f lammpsx/_lammpsx.so lammpsx/_lammpsx.dylib lammpsx/_lammpsx.dll
+	rm -f trajet/_trajet.so trajet/_trajet.dylib trajet/_trajet.dll
 	rm -f tests/fuzz_parse tests/fuzz_scan
 	rm -rf build dist *.egg-info
 
-.PHONY: all native dist test fuzz benchmark clean profile
+.PHONY: all native dist test fuzz benchmark profile ipb clean

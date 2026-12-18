@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Faris Muhammad
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
 import ctypes
@@ -9,17 +12,31 @@ from pathlib import Path
 
 import numpy as np
 
-from lammpsx._lib import LammpsxError, check, lib
+from trajet._lib import TrajetError, check, lib
 
-LX_EROW = 7
-LX_EID = 8
-LX_EMISSING = 10
-LX_EWIDTH = 11
+TJ_EROW = 7
+TJ_EID = 8
+TJ_EMISSING = 10
+TJ_EWIDTH = 11
+
+def default_threads() -> int:
+    "TRAJET_NUM_THREADS, else the cores this process may use"
+    value = os.environ.get("TRAJET_NUM_THREADS")
+    if value:
+        if not value.isdigit() or int(value) < 1:
+            raise ValueError(f"TRAJET_NUM_THREADS must be a whole number >= 1, not {value!r}")
+        return int(value)
+
+    if hasattr(os, "process_cpu_count"):
+        return os.process_cpu_count() or 1
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0)) or 1
+    return os.cpu_count() or 1
 
 def index_path(filename: str) -> str:
     "Hidden index file next to the dump"
     path = Path(filename)
-    return str(path.with_name(f".{path.name}_lammpsx.idx"))
+    return str(path.with_name(f".{path.name}_trajet.idx"))
 
 def natural_key(path: str) -> list:
     "dump.2 before dump.10"
@@ -58,7 +75,7 @@ class DumpFiles:
     def close(self) -> None:
         for handle in self._handles:
             if handle:
-                lib.lx_close(handle)
+                lib.tj_close(handle)
         self._handles = []
 
     @property
@@ -109,7 +126,7 @@ class DumpFiles:
         if one:
             handle, local = one
             error_line = ctypes.c_int64()
-            code = lib.lx_read_ids(handle, local, cols, len(cols), ids, len(ids), out.ctypes.data,
+            code = lib.tj_read_ids(handle, local, cols, len(cols), ids, len(ids), out.ctypes.data,
                                    error_line)
             check(code, self.where(index, self.frames[index][0][0], error_line.value))
             return out
@@ -119,10 +136,10 @@ class DumpFiles:
         found = at < len(all_ids)
         found[found] = all_ids[at[found]] == ids[found]
         if not np.all(found):
-            check(LX_EMISSING, self.where(index))
+            check(TJ_EMISSING, self.where(index))
         repeated = (at + 1 < len(all_ids)) & (all_ids[np.minimum(at + 1, len(all_ids) - 1)] == ids)
         if np.any(repeated):
-            check(LX_EID, self.where(index))
+            check(TJ_EID, self.where(index))
 
         out[:] = values[at]
         return out
@@ -130,7 +147,7 @@ class DumpFiles:
     def read_merged(self, index: int, cols: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         columns = self.columns(index)
         if "id" not in columns:
-            raise LammpsxError(lib.lx_strerror(LX_EMISSING).decode() + self.where(index))
+            raise TrajetError(lib.tj_strerror(TJ_EMISSING).decode() + self.where(index))
 
         return self._gather(index, lambda file, local, n: self._read_part(
             self._handles[file], local, file, index, cols, np.dtype(np.float64), 0,
@@ -148,7 +165,7 @@ class DumpFiles:
 
     def _read_part(self, handle, local: int, file: int, index: int, cols: np.ndarray,
                    dtype: np.dtype, sort: int, out: np.ndarray) -> np.ndarray:
-        read = lib.lx_read_int if dtype == np.int64 else lib.lx_read
+        read = lib.tj_read_int if dtype == np.int64 else lib.tj_read
         error_line = ctypes.c_int64()
         code = read(handle, local, cols, len(cols), sort, out.ctypes.data, out.shape[0],
                     error_line)
@@ -163,9 +180,9 @@ class DumpFiles:
             out = np.zeros(max(n_atoms, 1), dtype=f"S{width}")
             longest = ctypes.c_int64()
             error_line = ctypes.c_int64()
-            code = lib.lx_read_text(handle, local, col, sort, out.ctypes.data, width, n_atoms,
+            code = lib.tj_read_text(handle, local, col, sort, out.ctypes.data, width, n_atoms,
                                     longest, error_line)
-            if code == LX_EWIDTH and longest.value > width:
+            if code == TJ_EWIDTH and longest.value > width:
                 width = (longest.value + 7) // 8 * 8
                 continue
 
@@ -197,13 +214,14 @@ class DumpFiles:
     def _open(self, path: str) -> int:
         err = ctypes.c_int()
         cache = os.fsencode(index_path(path)) if self._cache_index else None
-        handle = lib.lx_open_cached(os.fsencode(path), cache, ctypes.byref(err))
+        handle = lib.tj_open_threads(os.fsencode(path), cache, default_threads(),
+                                     ctypes.byref(err))
         if not handle:
             check(err.value or 1, f" ({path})")
 
         self._handles.append(handle)
         self.filenames.append(path)
-        self.truncated += lib.lx_ntruncated(handle)
+        self.truncated += lib.tj_ntruncated(handle)
         return len(self._handles) - 1
 
     def _info(self, file: int, local: int, index: int | None = None) -> tuple:
@@ -211,37 +229,37 @@ class DumpFiles:
         n_atoms = ctypes.c_int64()
         box = np.zeros(9, dtype=np.float64)
         triclinic = ctypes.c_int()
-        check(lib.lx_frame_info(self._handles[file], local, timestep, n_atoms, box, triclinic),
+        check(lib.tj_frame_info(self._handles[file], local, timestep, n_atoms, box, triclinic),
               self.where(index, file) if index is not None else f" ({self.filenames[file]})")
         return timestep.value, n_atoms.value, box, bool(triclinic.value)
 
     def _columns(self, file: int, local: int) -> list[str]:
         handle = self._handles[file]
-        need = lib.lx_frame_columns(handle, local, None, 0)
+        need = lib.tj_frame_columns(handle, local, None, 0)
         if need < 0:
             check(-need)
 
         buf = ctypes.create_string_buffer(int(need))
-        lib.lx_frame_columns(handle, local, buf, need)
+        lib.tj_frame_columns(handle, local, buf, need)
         return buf.value.decode().split()
 
     def _expand(self, path: str) -> list[list[tuple[int, int]]]:
         if not is_pattern(path):
             file = self._open(path)
-            return [[(file, local)] for local in range(lib.lx_nframes(self._handles[file]))]
+            return [[(file, local)] for local in range(lib.tj_nframes(self._handles[file]))]
 
         streams = []
         for proc, paths in sorted(self._match(path).items()):
             frames = []
             for name in paths:
                 file = self._open(name)
-                for local in range(lib.lx_nframes(self._handles[file])):
+                for local in range(lib.tj_nframes(self._handles[file])):
                     frames.append((self._info(file, local)[0], file, local))
 
             frames.sort(key=lambda frame: frame[0])
             for a, b in zip(frames, frames[1:]):
                 if a[0] == b[0]:
-                    raise LammpsxError(f"timestep {a[0]} is in {self.filenames[a[1]]} and "
+                    raise TrajetError(f"timestep {a[0]} is in {self.filenames[a[1]]} and "
                                        f"{self.filenames[b[1]]}: a pattern must give each "
                                        f"timestep once; pass a list of files to choose")
             streams.append([(file, local) for _, file, local in frames])
@@ -254,7 +272,7 @@ class DumpFiles:
         "Matching files by processor number"
         names = sorted(glob.glob(path.replace("%", "*")), key=natural_key)
         if not names:
-            raise LammpsxError(f"no files match {path}")
+            raise TrajetError(f"no files match {path}")
         if "%" not in path:
             return {0: names}
 
@@ -265,7 +283,7 @@ class DumpFiles:
             if match:
                 groups.setdefault(int(match.group(1)), []).append(name)
         if not groups:
-            raise LammpsxError(f"no files match {path}")
+            raise TrajetError(f"no files match {path}")
         return groups
 
     def _merge(self, path: str, streams: list) -> list[list[tuple[int, int]]]:
@@ -274,7 +292,7 @@ class DumpFiles:
         longest = max(len(stream) for stream in streams)
         if n_frames != longest:
             if self.truncated == 0:
-                raise LammpsxError(f"the files of {path} hold different numbers of frames "
+                raise TrajetError(f"the files of {path} hold different numbers of frames "
                                    f"({n_frames} to {longest}): the set is incomplete")
             self.truncated += longest - n_frames
 
@@ -294,7 +312,7 @@ class DumpFiles:
                 elif other_box.tobytes() != box.tobytes() or other_triclinic != triclinic:
                     problem = "another box"
                 if problem:
-                    raise LammpsxError(f"frame {k} of {self.filenames[part[0]]} has {problem} "
+                    raise TrajetError(f"frame {k} of {self.filenames[part[0]]} has {problem} "
                                        f"than {self.filenames[first[0]]}: processor files "
                                        f"must match frame by frame")
             frames.append(parts)

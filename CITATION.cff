@@ -5,7 +5,7 @@ authors:
   - family-names: "Muhammad"
     given-names: "Faris"
     orcid: "https://orcid.org/0009-0003-4781-6541"
-title: "lammpsx"
+title: "trajet"
 doi: "10.5281/zenodo.25157403"
 abstract: "A fast reader for LAMMPS text dump files, with an MDAnalysis-style Python API."
 keywords:
@@ -13,8 +13,8 @@ keywords:
   - molecular dynamics
   - trajectory
   - file parsing
-version: "1.1.0"
-date-released: 2026-12-14
-url: "https://lammpsx.farismuhd.dev"
-repository-code: "https://github.com/farismuhammad17/lammpsx"
+version: "1.2.0"
+date-released: 2026-12-18
+url: "https://trajet.farismuhd.dev"
+repository-code: "https://github.com/farismuhammad17/trajet"
 license: "MIT"

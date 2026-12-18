@@ -1,10 +1,10 @@
 name: I know a faster reader
-description: A LAMMPS dump reader that beats lammpsx on the benchmark
+description: A LAMMPS dump reader that beats trajet on the benchmark
 labels: [benchmark]
 body:
   - type: markdown
     attributes:
-      value: "lammpsx aims to be the fastest reader of LAMMPS text dumps without ever giving a different number. If something beats it, we want to know, and to add it to the benchmark."
+      value: "trajet aims to be the fastest reader of LAMMPS text dumps without ever giving a different number. If something beats it, we want to know, and to add it to the benchmark."
   - type: input
     id: reader
     attributes:
@@ -39,8 +39,8 @@ body:
   - type: dropdown
     id: agree
     attributes:
-      label: Do its positions match lammpsx's exactly?
-      description: benchmark.py prints the largest difference against lammpsx.
+      label: Do its positions match trajet's exactly?
+      description: benchmark.py prints the largest difference against trajet.
       options:
         - "Yes, 0.0 difference"
         - "No, it differs"

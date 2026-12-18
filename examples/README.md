@@ -1,6 +1,6 @@
 # Examples
 
-Short analyses of the Lennard-Jones melt dumps the benchmark uses, to show what lammpsx is for. Make a dump first, then run any script with its size (10 MB by default):
+Short analyses of the Lennard-Jones melt dumps the benchmark uses, to show what trajet is for. Make a dump first, then run any script with its size (10 MB by default):
 
 ```bash
 cd benchmark && make 10mb && cd ..

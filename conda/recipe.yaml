@@ -1,20 +1,20 @@
 context:
-  version: "1.0.0"
+  version: "1.2.0"
 
 package:
-  name: lammpsx
+  name: trajet
   version: ${{ version }}
 
 source:
-  url: https://files.pythonhosted.org/packages/source/l/lammpsx/lammpsx-${{ version }}.tar.gz
-  sha256: 24945fa7fef562c2f2a5f6c0bd2b4b32181580cc0ff8ff64bd2827b34fd330e7
+  url: https://files.pythonhosted.org/packages/source/t/trajet/trajet-${{ version }}.tar.gz
+  # Of trajet-1.2.0.tar.gz on PyPI, once 1.2.0 is released
+  sha256: 0000000000000000000000000000000000000000000000000000000000000000
 
 build:
   number: 0
   skip:
     - match(python, "<3.10")
   script:
-    # MSVC can't build the vector extensions; conda's -O2 would override -O3
     - if: win
       then:
         - set "CC=clang"
@@ -41,7 +41,7 @@ requirements:
 tests:
   - python:
       imports:
-        - lammpsx
+        - trajet
       pip_check: true
   - files:
       source:
@@ -50,10 +50,11 @@ tests:
       - python tests/run_tests.py
 
 about:
-  homepage: https://github.com/farismuhammad17/lammpsx
-  repository: https://github.com/farismuhammad17/lammpsx
+  homepage: https://trajet.farismuhd.dev
+  repository: https://github.com/farismuhammad17/trajet
+  documentation: https://trajet.farismuhd.dev
   summary: "The fastest LAMMPS dump reader: a C core with an MDAnalysis-style API, exact to the bit"
-  description: "lammpsx is the fastest of every LAMMPS dump reader we've benchmarked, including MDAnalysis, OVITO, ASE, and mdapy, with bit-identical output."
+  description: "trajet is the fastest of every LAMMPS dump reader we've benchmarked, including MDAnalysis, OVITO, ASE, and mdapy, with bit-identical output."
   license: MIT
   license_file: LICENSE
 

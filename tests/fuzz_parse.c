@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Faris Muhammad
+// SPDX-License-Identifier: MIT
+
 /*
 parse_f64 against strtod_l and parse_i64 against strtoll, bit for bit. Each string is also
 read open, as in a row, with random bytes after it: the same as reading it to its separator.
@@ -13,7 +16,7 @@ read open, as in a row, with random bytes after it: the same as reading it to it
 #include <string.h>
 
 static long long el_decided = 0, el_gave_up = 0;
-#define LX_EISEL_LEMIRE_SEEN(decided) ((decided) ? el_decided++ : el_gave_up++)
+#define TJ_EISEL_LEMIRE_SEEN(decided) ((decided) ? el_decided++ : el_gave_up++)
 
 #include "../src/parse.h"
 

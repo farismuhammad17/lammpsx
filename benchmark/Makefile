@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Faris Muhammad
+# SPDX-License-Identifier: MIT
+
 LMP     ?= lmp
 PYTHON  ?= python3
 DATA    := data

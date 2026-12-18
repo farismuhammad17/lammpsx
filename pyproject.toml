@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "lammpsx"
+name = "trajet"
 dynamic = ["version"]
 description = "The fastest LAMMPS dump reader: a C core with an MDAnalysis-style API, exact to the bit"
 readme = "README.md"
@@ -35,30 +35,33 @@ test = ["MDAnalysis>=2.0"]
 benchmark = [
     "MDAnalysis>=2.0", "ase>=3.22", "ovito>=3.9", "matplotlib>=3.5",
     "mdapy>=2.2; python_version >= '3.12'",
+    "psutil>=5.9; sys_platform == 'win32'",
 ]
 dev = [
     "MDAnalysis>=2.0", "ase>=3.22", "ovito>=3.9", "matplotlib>=3.5",
     "mdapy>=2.2; python_version >= '3.12'",
-    "lammps", "build",
+    "psutil>=5.9; sys_platform == 'win32'",
+    "lammps", "build", "ziglang>=0.13",
 ]
 all = [
     "MDAnalysis>=2.0", "ase>=3.22", "ovito>=3.9", "matplotlib>=3.5",
     "mdapy>=2.2; python_version >= '3.12'",
-    "lammps", "build",
+    "psutil>=5.9; sys_platform == 'win32'",
+    "lammps", "build", "ziglang>=0.13",
 ]
 
 [project.urls]
-Homepage = "https://lammpsx.farismuhd.dev"
-Source = "https://github.com/farismuhammad17/lammpsx"
-Issues = "https://github.com/farismuhammad17/lammpsx/issues"
-Benchmark = "https://github.com/farismuhammad17/lammpsx/tree/main/benchmark/results"
-Porting = "https://github.com/farismuhammad17/lammpsx/tree/main/Porting"
+Homepage = "https://trajet.farismuhd.dev"
+Source = "https://github.com/farismuhammad17/trajet"
+Issues = "https://github.com/farismuhammad17/trajet/issues"
+Benchmark = "https://github.com/farismuhammad17/trajet/tree/main/benchmark/results"
+Porting = "https://github.com/farismuhammad17/trajet/tree/main/Porting"
 
 [tool.setuptools]
-packages = ["lammpsx"]
+packages = ["trajet"]
 
 [tool.setuptools.dynamic]
-version = { attr = "lammpsx.__version__" }
+version = { attr = "trajet.__version__" }
 
 # py3-none-<platform>: one Python per platform builds the wheel
 [tool.cibuildwheel]

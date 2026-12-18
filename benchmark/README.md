@@ -1,11 +1,11 @@
 # Benchmark
 
-`benchmark.py` reads every atom position of every frame of LAMMPS dumps of several sizes with lammpsx and with other readers, checks they all got the same numbers, and plots the time and peak memory each one needed.
+`benchmark.py` reads every atom position of every frame of LAMMPS dumps of several sizes with trajet and with other readers, checks they all got the same numbers, and plots the time and peak memory each one needed.
 
 | library | how it reads |
 | --- | --- |
-| lammpsx | `Universe(path, cache_index=False).trajectory.timeseries()`, on every core |
-| lammpsx, 1 thread | the same, `threads=1` |
+| trajet | `Universe(path, cache_index=False).trajectory.timeseries()`, on every core |
+| trajet, 1 thread | the same, `threads=1` |
 | MDAnalysis | `Universe(path, format="LAMMPSDUMP")`, one `trajectory.timeseries(order="fac")` call |
 | ASE | `ase.io.iread(path, format="lammps-dump-text")`, positions of each `Atoms` |
 | OVITO | `import_file(path)`, positions of each computed frame |
@@ -14,7 +14,7 @@
 Install all required libraries with (pip skips libraries already installed by default):
 
 ```
-pip install "lammpsx[benchmark]"      # or, from a clone: pip install -e ".[benchmark]"
+pip install "trajet[benchmark]"       # or, from a clone: pip install -e ".[benchmark]"
 ```
 
 ## Run
@@ -23,7 +23,7 @@ pip install "lammpsx[benchmark]"      # or, from a clone: pip install -e ".[benc
     python3 benchmark.py      # every data/melt_NAME.lammpstrj there is
 
     python3 benchmark.py --sizes 10mb 5gb     # only data/melt_10mb.lammpstrj and data/melt_5gb.lammpstrj
-    python3 benchmark.py --libraries lammpsx mdanalysis --timeout 600 --rounds 3
+    python3 benchmark.py --libraries trajet mdanalysis --timeout 600 --rounds 3
     python3 benchmark.py --cold               # read from disk instead of the page cache
     python3 benchmark.py --fresh              # forget earlier results
     python3 benchmark.py --no-save            # print the results, write nothing
@@ -43,25 +43,25 @@ The plot is log-log: time against file size, with every dump as a named tick. A 
 - **First run**: the untimed warm-up run, import + read. For information only: it is the first time that library's files load in a while, and it changes from run to run.
 - **Cores used**: CPU time of every thread of the process over the read, divided by its time.
 - **Peak memory** of that process (resident set), and how much of it the imports alone took.
-- **Agreement**: every library's positions, sorted by atom id, against the first library's (lammpsx by default), as the largest absolute difference. MDAnalysis stores positions as float32, so expect differences around 1e-6 from it; float64 readers should match exactly.
+- **Agreement**: every library's positions, sorted by atom id, against the first library's (trajet by default), as the largest absolute difference. MDAnalysis stores positions as float32, so expect differences around 1e-6 from it; float64 readers should match exactly.
 - **Versions** of every library, and the CPU, system and Python, are written with the results.
 
 A run past `--timeout` (default 30 min) is stopped, listed under the plot instead of drawn, and not run again.
 
 ## Fairness
 
-Every library gets the same conditions, and lammpsx gets nothing the others do not:
+Every library gets the same conditions, and trajet gets nothing the others do not:
 
-- **A fresh Python process for every single run**, started with the same environment (`LAMMPSX_NUM_THREADS` is removed, so "every core" means every core), except that mdapy is held to one thread (`MDAPY_NUM_THREADS=1`, `POLARS_MAX_THREADS=1`).
+- **A fresh Python process for every single run**, started with the same environment (`TRAJET_NUM_THREADS` is removed, so "every core" means every core), except that mdapy is held to one thread (`MDAPY_NUM_THREADS=1`, `POLARS_MAX_THREADS=1`).
 - **The same file state before every run**: read once into the page cache, or with `--cold` dropped from it, so each run reads from disk.
-- **A quiet process when the clock starts.** Importing numpy starts one OpenBLAS thread per core that spins for a moment. A library that imports quickly (lammpsx) would start its read while those threads still burn CPU, and a slow import would hide it, so every run waits until no background thread uses the CPU before starting the clock.
+- **A quiet process when the clock starts.** Importing numpy starts one OpenBLAS thread per core that spins for a moment. A library that imports quickly (trajet) would start its read while those threads still burn CPU, and a slow import would hide it, so every run waits until no background thread uses the CPU before starting the clock.
 - **One warm-up round** of every library (`--warmup`), not counted in the median, so the CPU clock is up to speed for everyone; the first round ran 30-50% slower for every library without it. Its time is still shown, as "first run".
 - **Imports timed apart from the read**, so a library that is slow to load is not charged for it in the read time, and a library that is quick to load still gets credit for it in "import" and "import + read".
 - **Rotating order**: each round runs every library once, and the order shifts by one each round, so no library always runs first on a cool CPU or right after a heavy one.
 - **The median, not the best run**, so one lucky run does not count.
-- **No cached work**: lammpsx's saved frame index is off (`cache_index=False`), so it indexes the file every run, as the others do.
+- **No cached work**: trajet's saved frame index is off (`cache_index=False`), so it indexes the file every run, as the others do.
 - **The fastest standard way to get positions** from each library: for MDAnalysis its own `timeseries`, which measured the same as its frame loop.
-- **One core for every library but lammpsx.** MDAnalysis, ASE and OVITO read on one core by default, and mdapy is held to one, so "lammpsx, 1 thread" is the like-for-like comparison with all of them, and "lammpsx" shows what every core adds.
+- **One core for every library but trajet.** MDAnalysis, ASE and OVITO read on one core by default, and mdapy is held to one, so "trajet, 1 thread" is the like-for-like comparison with all of them, and "trajet" shows what every core adds.
 - **The same result** from everyone: every position of every frame, sorted by atom id. The conversion to float64 for the agreement check is done after the clock stops.
 
 ## The dumps

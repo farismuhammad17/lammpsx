@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Faris Muhammad
+# SPDX-License-Identifier: MIT
+
 """
 Times every library reading every position of the melt dumps, checks they agree, and plots
 it. Each run is a fresh process with the file in the same cache state; order rotates between
@@ -6,7 +9,7 @@ rounds and the median counts. See README.md, "Fairness".
     python3 benchmark.py
     python3 benchmark.py --sizes 10mb 100mb --timeout 600
     python3 benchmark.py --sizes all    # every dump in data/, not only DEFAULT_SIZES
-    python3 benchmark.py --libraries lammpsx mdanalysis --rounds 3
+    python3 benchmark.py --libraries trajet mdanalysis --rounds 3
     python3 benchmark.py --no-save      # print the results, write nothing
     python3 benchmark.py --cold         # evict the file from the page cache before each run
     python3 benchmark.py --fresh        # forget earlier results
@@ -20,13 +23,18 @@ import importlib.util
 import json
 import os
 import platform
-import resource
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:
+    resource = None
+    import psutil
 
 import numpy as np
 
@@ -41,21 +49,22 @@ README_END = "<!-- benchmark:end -->"
 DEFAULT_SIZES = ["10mb", "50mb", "100mb", "500mb", "1gb"]
 REPO_ROOT = HERE.parent
 
-# This checkout, installed or not
-sys.path.insert(0, str(REPO_ROOT))
+# This checkout when it is built, else the installed package
+if any((REPO_ROOT / "trajet").glob("_trajet.*")):
+    sys.path.insert(0, str(REPO_ROOT))
 
 def find_sizes() -> dict[str, Path]:
     "data/melt_NAME.lammpstrj by NAME, smallest first"
     dumps = sorted(DATA_DIR.glob("melt_*.lammpstrj"), key=lambda path: path.stat().st_size)
     return {path.stem.removeprefix("melt_"): path for path in dumps}
 
-def read_lammpsx(path: Path, threads: int | None = None) -> np.ndarray:
+def read_trajet(path: Path, threads: int | None = None) -> np.ndarray:
     "One timeseries call on every core; no saved index, so every run indexes like the others"
-    import lammpsx
-    return lammpsx.Universe(path, cache_index=False).trajectory.timeseries(threads=threads)
+    import trajet
+    return trajet.Universe(path, cache_index=False).trajectory.timeseries(threads=threads)
 
-def read_lammpsx_one_thread(path: Path) -> np.ndarray:
-    return read_lammpsx(path, threads=1)
+def read_trajet_one_thread(path: Path) -> np.ndarray:
+    return read_trajet(path, threads=1)
 
 def read_mdanalysis(path: Path) -> np.ndarray:
     import MDAnalysis as mda
@@ -89,8 +98,8 @@ def read_mdapy(path: Path) -> np.ndarray:
 
 # name: (reader, module needed, label)
 LIBRARIES = {
-    'lammpsx':        (read_lammpsx,            "lammpsx",    "lammpsx"),
-    'lammpsx-1':      (read_lammpsx_one_thread, "lammpsx",    "lammpsx, 1 thread"),
+    'trajet':         (read_trajet,             "trajet",     "trajet"),
+    'trajet-1':       (read_trajet_one_thread,  "trajet",     "trajet, 1 thread"),
     'mdanalysis':     (read_mdanalysis,         "MDAnalysis", "MDAnalysis"),
     'ase':            (read_ase,                "ase",        "ASE"),
     'ovito':          (read_ovito,              "ovito",      "OVITO"),
@@ -99,8 +108,8 @@ LIBRARIES = {
 
 # Imported before the clock starts, lazy imports too (ASE loads its reader on first use)
 IMPORTS = {
-    'lammpsx':        ["lammpsx"],
-    'lammpsx-1':      ["lammpsx"],
+    'trajet':         ["trajet"],
+    'trajet-1':       ["trajet"],
     'mdanalysis':     ["MDAnalysis"],
     'ase':            ["ase.io", "ase.io.lammpsrun"],
     'ovito':          ["ovito.io"],
@@ -108,15 +117,15 @@ IMPORTS = {
 }
 
 STYLES = {
-    'lammpsx':        {'color': "#257de0", 'linestyle': "-",  'marker': "o"},
-    'lammpsx-1':      {'color': "#257de0", 'linestyle': "--", 'marker': "o"},
+    'trajet':         {'color': "#257de0", 'linestyle': "-",  'marker': "o"},
+    'trajet-1':       {'color': "#257de0", 'linestyle': "--", 'marker': "o"},
     'mdanalysis':     {'color': "#f47230", 'linestyle': "-",  'marker': "s"},
     'ase':            {'color': "#00b894", 'linestyle': "-",  'marker': "^"},
     'ovito':          {'color': "#f2a600", 'linestyle': "-",  'marker': "D"},
     'mdapy':          {'color': "#8e6bd8", 'linestyle': "-",  'marker': "v"},
 }
 
-# Every library but lammpsx on one core, like "lammpsx, 1 thread"; read when mdapy and polars load
+# Every library but trajet on one core, like "trajet, 1 thread"; read when mdapy and polars load
 ENVIRONMENT = {
     'mdapy':          {'MDAPY_NUM_THREADS': "1", 'POLARS_MAX_THREADS': "1"},
 }
@@ -164,6 +173,18 @@ def resident_mb() -> float:
             return int(line.split()[1]) * 1024 / 1e6
     return 0.0
 
+def cpu_and_peak() -> tuple[float, float]:
+    "CPU seconds so far and peak memory in MB"
+    if resource is None:
+        process = psutil.Process()
+        times = process.cpu_times()
+        return times.user + times.system, process.memory_info().peak_wset / 1e6
+
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    # ru_maxrss is KiB on Linux, bytes on macOS
+    peak = usage.ru_maxrss / 1e6 if sys.platform == "darwin" else usage.ru_maxrss * 1024 / 1e6
+    return usage.ru_utime + usage.ru_stime, peak
+
 def worker(library: str, dump: Path, out: Path | None) -> None:
     "Runs one library on one dump in this process and prints its timings as JSON, last line"
     reader = LIBRARIES[library][0]
@@ -180,17 +201,13 @@ def worker(library: str, dump: Path, out: Path | None) -> None:
     settle()
     import_mb = resident_mb()
 
-    before = resource.getrusage(resource.RUSAGE_SELF)
+    cpu_before, _ = cpu_and_peak()
     start = time.perf_counter()
     positions = reader(dump)
     seconds = time.perf_counter() - start
-    after = resource.getrusage(resource.RUSAGE_SELF)
+    cpu_after, peak_mb = cpu_and_peak()
 
-    cpu_seconds = (after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)
-
-    # ru_maxrss is KiB on Linux, bytes on macOS
-    peak = after.ru_maxrss
-    peak_mb = peak / 1e6 if sys.platform == "darwin" else peak * 1024 / 1e6
+    cpu_seconds = cpu_after - cpu_before
 
     if out is not None:
         np.save(out, np.asarray(positions, dtype=np.float64))
@@ -209,9 +226,9 @@ def evict_cache(dump: Path) -> None:
         os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
 
 def run_one(library: str, dump: Path, out: Path | None, timeout: float) -> dict:
-    "worker() in a fresh process, without LAMMPSX_NUM_THREADS"
+    "worker() in a fresh process, without TRAJET_NUM_THREADS"
     command = [sys.executable, __file__, "--worker", library, str(dump), str(out or "-")]
-    env = {key: value for key, value in os.environ.items() if key != "LAMMPSX_NUM_THREADS"}
+    env = {key: value for key, value in os.environ.items() if key != "TRAJET_NUM_THREADS"}
     env.update(ENVIRONMENT.get(library, {}))
 
     try:
@@ -360,13 +377,14 @@ def update_readme(table: Path, readme: Path) -> None:
     "Copies the table into the README between the markers"
     if not readme.exists():
         return
-    text = readme.read_text()
+    text = readme.read_text(encoding="utf-8")
     start, end = text.find(README_START), text.find(README_END)
     if start < 0 or end < start:
         return
 
-    body = table.read_text().strip()
-    readme.write_text(text[:start + len(README_START)] + "\n\n" + body + "\n\n" + text[end:])
+    body = table.read_text(encoding="utf-8").strip()
+    readme.write_text(text[:start + len(README_START)] + "\n\n" + body + "\n\n" + text[end:],
+                        encoding="utf-8")
 
 def table(results: list[dict], meta: dict) -> str:
     lines = []
@@ -478,7 +496,7 @@ def plot(results: list[dict], path: Path, kind: str = "time") -> None:
     plt.close(fig)
 
 def get_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Benchmark lammpsx against other LAMMPS readers")
+    parser = argparse.ArgumentParser(description="Benchmark trajet against other LAMMPS readers")
     parser.add_argument("--sizes", nargs="+",
         help="Dumps to run, by NAME of data/melt_NAME.lammpstrj, or all "
              "(default: DEFAULT_SIZES, those there).")
@@ -516,7 +534,7 @@ def main() -> None:
 
     saved_meta, saved = {}, []
     if results_path.exists():
-        loaded = json.loads(results_path.read_text())
+        loaded = json.loads(results_path.read_text(encoding="utf-8"))
         saved_meta, saved = (loaded['meta'], loaded['results']) if isinstance(loaded, dict) \
                             else ({}, loaded)
     # MDAnalysis once had a per-frame loop as 'mdanalysis'; its timeseries run is the one kept
@@ -529,6 +547,8 @@ def main() -> None:
     else:
         if args.rounds < 1:
             raise SystemExit("--rounds must be at least 1")
+        if args.cold and not hasattr(os, "posix_fadvise"):
+            raise SystemExit("--cold needs posix_fadvise (Linux)")
 
         found = find_sizes()
         if args.sizes == ["all"]:
@@ -565,9 +585,10 @@ def main() -> None:
                   "so they are replaced")
 
         RESULTS_DIR.mkdir(exist_ok=True)
-        results_path.write_text(json.dumps({'meta': meta, 'results': results}, indent=2))
+        results_path.write_text(json.dumps({'meta': meta, 'results': results}, indent=2),
+                                encoding="utf-8")
 
-    (RESULTS_DIR / "benchmark.md").write_text(table(results, meta))
+    (RESULTS_DIR / "benchmark.md").write_text(table(results, meta), encoding="utf-8")
     for kind in PLOTS:
         plot(results, RESULTS_DIR / f"{kind}.png", kind)
     update_readme(RESULTS_DIR / "benchmark.md", README)

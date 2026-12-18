@@ -1,20 +1,20 @@
 # Porting from ASE
 
-ASE reads a dump into one `Atoms` per frame. lammpsx gives a `Universe` whose trajectory moves between frames, and whole-trajectory arrays in one call.
+ASE reads a dump into one `Atoms` per frame. trajet gives a `Universe` whose trajectory moves between frames, and whole-trajectory arrays in one call.
 
 ```python
 from ase.io import read                                       # before
 frames = read("run.lammpstrj", index=":", format="lammps-dump-text")
 xyz = np.stack([atoms.get_positions() for atoms in frames])
 
-import lammpsx                                                # after
-u = lammpsx.Universe("run.lammpstrj", absolute_coordinates=True)
+import trajet                                                 # after
+u = trajet.Universe("run.lammpstrj", absolute_coordinates=True)
 xyz = u.trajectory.timeseries()                               # (frames, atoms, 3)
 ```
 
-| ASE | lammpsx |
+| ASE | trajet |
 | --- | --- |
-| `read(path, index=":", format="lammps-dump-text")` | `u = lammpsx.Universe(path)`, then `u.trajectory` |
+| `read(path, index=":", format="lammps-dump-text")` | `u = trajet.Universe(path)`, then `u.trajectory` |
 | `atoms = frames[i]` | `ts = u.trajectory[i]` |
 | `atoms.get_positions()` | `ts.positions` (see Positions below) |
 | `atoms.get_velocities()` | `ts.velocities`, in the dump's units (see Units) |
@@ -29,11 +29,11 @@ Both sort atoms by id.
 
 ## Positions
 
-For `x y z` columns ASE keeps LAMMPS's positions, and for `xs ys zs` it measures from the box corner. lammpsx shifts both so the box starts at 0, as MDAnalysis does; `absolute_coordinates=True` gives LAMMPS's positions for every column type, which equals ASE's for `x y z`. ASE ignores image flags; `unwrap_images=True` unwraps with LAMMPS's own formula.
+For `x y z` columns ASE keeps LAMMPS's positions, and for `xs ys zs` it measures from the box corner. trajet shifts both so the box starts at 0, as MDAnalysis does; `absolute_coordinates=True` gives LAMMPS's positions for every column type, which equals ASE's for `x y z`. ASE ignores image flags; `unwrap_images=True` unwraps with LAMMPS's own formula.
 
 ## Units
 
-ASE converts velocities from the dump's units (`metal` unless told otherwise) into its own; lammpsx keeps the numbers in the file. For a `metal` dump:
+ASE converts velocities from the dump's units (`metal` unless told otherwise) into its own; trajet keeps the numbers in the file. For a `metal` dump:
 
 ```python
 import ase.units
@@ -44,7 +44,7 @@ Positions and forces are the same in both.
 
 ## Keeping ASE for analysis
 
-Build an `Atoms` from a lammpsx frame when you need ASE's tools:
+Build an `Atoms` from a trajet frame when you need ASE's tools:
 
 ```python
 from ase import Atoms

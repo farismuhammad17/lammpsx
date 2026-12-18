@@ -1,12 +1,12 @@
-# Contributing to lammpsx
+# Contributing to trajet
 
-Bug reports, faster ideas and pull requests are all welcome. lammpsx has one rule above speed: **every fast path gives exactly the same result as the slow path, bit for bit, or falls back to it.** A change that is faster but changes a single parsed value, even in the last bit, will not be merged.
+Bug reports, faster ideas and pull requests are all welcome. trajet has one rule above speed: **every fast path gives exactly the same result as the slow path, bit for bit, or falls back to it.** A change that is faster but changes a single parsed value, even in the last bit, will not be merged.
 
 ## Setting up
 
 ```bash
-git clone https://github.com/farismuhammad17/lammpsx
-cd lammpsx
+git clone https://github.com/farismuhammad17/trajet
+cd trajet
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 make
@@ -22,10 +22,14 @@ make fuzz
 make fuzz CC=clang
 ```
 
-- `make test` runs `tests/test_lammpsx.py` twice, with the SIMD row scanner and with the scalar one (`LAMMPSX_SIMD=0`). Both must give the same values, errors and error lines.
+- `make test` runs `tests/test_trajet.py` twice, with the SIMD row scanner and with the scalar one (`TRAJET_SIMD=0`). Both must give the same values, errors and error lines.
 - `make fuzz` checks the SIMD scanner against the scalar one (`fuzz_scan`) and the number parser against `strtod` and `strtoll` (`fuzz_parse`), on random input and every token of the dumps in `benchmark/data/`. It must end with 0 mismatches. Run it with both gcc and clang: they compile the SIMD code differently.
 
 A new fast path needs three things: a slow reference it is checked against, cases in the fuzzers that reach it, and tests that pass with both scanners.
+
+`scripts/check.sh` runs all of the above with both compilers and stops at the first failure (`-q` skips the fuzzers).
+
+To run CI on a branch you've pushed, without a release, use `scripts/wheels.sh`: it starts the wheels workflow (every wheel, the sdist and the fuzzers), waits for it, and with `-d dist/ci` downloads the wheels; `-h` lists the options, and on a fork Actions must be enabled first. It is the way to build and test the Windows wheels without Windows: clang on Linux or in WSL builds for Linux, and only a Windows build shows what Windows gets.
 
 ## Benchmarking
 
@@ -56,4 +60,4 @@ You may use AI tools, but say so. If a code assistant or chat model wrote or sub
 
 ## License
 
-Contributions are released under the [MIT license](LICENSE), like the rest of lammpsx.
+Contributions are released under the [MIT license](LICENSE), like the rest of trajet.

@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Faris Muhammad
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
 import numpy as np
@@ -30,7 +33,7 @@ def style_fields(atom_style: str | None, comment: str | None, n_fields: int) -> 
 
     if comment:
         if comment not in ATOM_STYLES:
-            raise ValueError(f"atom style {comment!r} is not one lammpsx knows; give its columns "
+            raise ValueError(f"atom style {comment!r} is not one trajet knows; give its columns "
                              f"with atom_style, e.g. atom_style='id resid type charge x y z'")
         return ATOM_STYLES[comment].split()
 

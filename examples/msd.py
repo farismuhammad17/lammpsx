@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Faris Muhammad
+# SPDX-License-Identifier: MIT
+
 """
 Mean squared displacement and diffusion coefficient of the melted LJ liquid. The dump has
 wrapped positions and image flags, so unwrap_images=True gives continuous paths. In
@@ -11,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-import lammpsx
+import trajet
 
 SIZE = sys.argv[1] if len(sys.argv) > 1 else "10mb"
 DUMP = Path(__file__).resolve().parent.parent / "benchmark" / "data" / f"melt_{SIZE}.lammpstrj"
@@ -33,7 +36,7 @@ def einstein_msd(positions: np.ndarray) -> np.ndarray:
 
     return msd
 
-u = lammpsx.Universe(DUMP, dt=TIMESTEP, unwrap_images=True)
+u = trajet.Universe(DUMP, dt=TIMESTEP, unwrap_images=True)
 positions = u.trajectory.timeseries()
 
 frame_time = u.trajectory[1].time - u.trajectory[0].time

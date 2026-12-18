@@ -1,10 +1,10 @@
 name: Bug report
-description: lammpsx crashed, raised an error, or read a value that differs from the file
+description: trajet crashed, raised an error, or read a value that differs from the file
 labels: [bug]
 body:
   - type: markdown
     attributes:
-      value: "A crash or hang caused by a malformed file is a security issue: please [report it privately](https://github.com/farismuhammad17/lammpsx/security/advisories/new) instead."
+      value: "A crash or hang caused by a malformed file is a security issue: please [report it privately](https://github.com/farismuhammad17/trajet/security/advisories/new) instead."
   - type: textarea
     id: what
     attributes:
@@ -23,8 +23,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: lammpsx version
-      description: python -c "import lammpsx; print(lammpsx.__version__)"
+      label: trajet version
+      description: python -c "import trajet; print(trajet.__version__)"
     validations:
       required: true
   - type: input
@@ -67,7 +67,7 @@ body:
   - type: dropdown
     id: scalar
     attributes:
-      label: Does it also happen with LAMMPSX_SIMD=0?
+      label: Does it also happen with TRAJET_SIMD=0?
       options:
         - Not tried
         - "Yes"

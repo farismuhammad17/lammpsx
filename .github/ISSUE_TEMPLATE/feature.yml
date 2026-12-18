@@ -1,5 +1,5 @@
 name: Feature request
-description: Something lammpsx should read or do
+description: Something trajet should read or do
 labels: [enhancement]
 body:
   - type: textarea

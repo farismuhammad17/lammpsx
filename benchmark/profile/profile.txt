@@ -3,27 +3,25 @@
 #
 # Total Lost Samples: 0
 #
-# Samples: 68K of event 'armv8_pmuv3_0/cycles/Pu'
-# Event count (approx.): 8325564282
+# Samples: 15K of event 'armv8_pmuv3_0/cycles/Pu'
+# Event count (approx.): 6183951175
 #
-# Overhead  Command  Shared Object                                       Symbol                                     
-# ........  .......  ..................................................  ...........................................
+# Overhead  Command  Shared Object                                       Symbol                                 
+# ........  .......  ..................................................  .......................................
 #
-    17.48%  python3  _lammpsx.so                                         [.] parse_f64_open
-    12.57%  python3  _lammpsx.so                                         [.] read_digits
-    12.24%  python3  _lammpsx.so                                         [.] digit_run
-    11.07%  python3  _lammpsx.so                                         [.] take_starts
-     9.00%  python3  _lammpsx.so                                         [.] read_rows
-     8.32%  python3  libscipy_openblas64_-1b7162d6.so                    [.] blas_thread_server
-     6.36%  python3  _lammpsx.so                                         [.] movemask
-     3.30%  python3  _lammpsx.so                                         [.] newline_bits
-     2.94%  python3  _lammpsx.so                                         [.] parse_i64_open
-     2.62%  python3  _lammpsx.so                                         [.] classify
-     2.35%  python3  _lammpsx.so                                         [.] scan_row_simd
-     1.99%  python3  _lammpsx.so                                         [.] next_block
-     1.60%  python3  _lammpsx.so                                         [.] skip_lines_simd
-     1.33%  python3  _lammpsx.so                                         [.] is_sep
-     0.53%  python3  _lammpsx.so                                         [.] scan_row
+    20.83%  python3  _trajet.so                                          [.] parse_f64_open
+    15.98%  python3  _trajet.so                                          [.] read_digits
+    14.29%  python3  _trajet.so                                          [.] digit_run
+    12.56%  python3  _trajet.so                                          [.] take_starts
+    11.12%  python3  _trajet.so                                          [.] read_rows
+     3.49%  python3  _trajet.so                                          [.] parse_i64_open
+     3.03%  python3  _trajet.so                                          [.] scan_row_simd
+     2.82%  python3  _trajet.so                                          [.] classify
+     2.07%  python3  _trajet.so                                          [.] next_block
+     1.80%  python3  _trajet.so                                          [.] is_sep
+     1.70%  python3  _trajet.so                                          [.] mask64
+     0.81%  python3  _trajet.so                                          [.] at_end
+     0.72%  python3  _trajet.so                                          [.] newline_count
 
 
 #

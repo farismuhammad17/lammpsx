@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Faris Muhammad
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
 import ctypes
@@ -9,12 +12,12 @@ from pathlib import Path
 
 import numpy as np
 
-from lammpsx._lib import LammpsxError, check, lib
-from lammpsx.data import read_data
-from lammpsx.files import DumpFiles, index_path, is_pattern
+from trajet._lib import TrajetError, check, lib
+from trajet.data import read_data
+from trajet.files import DumpFiles, default_threads, index_path, is_pattern
 
-LX_SCALED = 1  # lx_read_positions flags
-LX_SHIFT = 2
+TJ_SCALED = 1  # tj_read_positions flags
+TJ_SHIFT = 2
 
 # "auto" takes the first one a frame has
 COORDINATE_CONVENTIONS = {
@@ -32,20 +35,6 @@ MDANALYSIS_COLUMNS = {"id", *VELOCITY_COLUMNS, *FORCE_COLUMNS,
                       *(name for group in COORDINATE_CONVENTIONS.values() for name in group)}
 
 SELECTION_RANGE = re.compile(r"^(-?\d+)(?:[:-](-?\d+))?$")
-
-def default_threads() -> int:
-    "LAMMPSX_NUM_THREADS, else the cores this process may use"
-    value = os.environ.get("LAMMPSX_NUM_THREADS")
-    if value:
-        if not value.isdigit() or int(value) < 1:
-            raise ValueError(f"LAMMPSX_NUM_THREADS must be a whole number >= 1, not {value!r}")
-        return int(value)
-
-    if hasattr(os, "process_cpu_count"):
-        return os.process_cpu_count() or 1
-    if hasattr(os, "sched_getaffinity"):
-        return len(os.sched_getaffinity(0)) or 1
-    return os.cpu_count() or 1
 
 def selection_mask(values: np.ndarray, selection: list[str], keyword: str) -> np.ndarray:
     mask = np.zeros(len(values), dtype=bool)
@@ -185,7 +174,7 @@ class DumpReader:
         self.n_frames = len(self._files.frames)
         self.truncated_frames = self._files.truncated
         if self.n_frames == 0:
-            raise LammpsxError(f"no complete frames in {self.filename}")
+            raise TrajetError(f"no complete frames in {self.filename}")
 
         missing = [name for name in self._asked_columns() if name not in self.columns(0)]
         if missing:
@@ -234,7 +223,7 @@ class DumpReader:
             first = self._files.read_text(index, columns.index(name))[:1]
             value = ctypes.c_double()
             raw = first[0].encode() if len(first) else b"0"
-            self._text[name] = not lib.lx_parse_f64(raw, len(raw), ctypes.byref(value))
+            self._text[name] = not lib.tj_parse_f64(raw, len(raw), ctypes.byref(value))
         return self._text[name]
 
     def read_text(self, index: int, name: str) -> np.ndarray:
@@ -271,11 +260,11 @@ class DumpReader:
         col_indices = np.array([columns.index(name) for name in names], dtype=np.int32)
         try:
             return self._files.read(index, col_indices, dtype, out)
-        except LammpsxError as e:
+        except TrajetError as e:
             raise self._name_column(index, names, dtype, e) from None
 
     def _name_column(self, index: int, names: list[str], dtype: np.dtype,
-                     error: LammpsxError) -> LammpsxError:
+                     error: TrajetError) -> TrajetError:
         "Names the column at fault when one fails on its own"
         if len(names) < 2:
             return error
@@ -284,13 +273,13 @@ class DumpReader:
         for name in names:
             try:
                 self.read_columns(index, [name], dtype=dtype)
-            except LammpsxError:
+            except TrajetError:
                 failing.append(name)
         if not failing or len(failing) == len(names):
             return error
 
         hint = " (it holds text: read it with read_text)" if self.is_text(failing[0], index) else ""
-        return LammpsxError(f"{error} in column {failing[0]!r}{hint}")
+        return TrajetError(f"{error} in column {failing[0]!r}{hint}")
 
     def _read_ids(self, index: int, names: list[str], columns: list[str], ids: np.ndarray,
                   out: np.ndarray | None, dtype: np.dtype) -> np.ndarray:
@@ -307,7 +296,7 @@ class DumpReader:
         if "id" not in columns:
             n_atoms = self._frame_info(index)[1]
             if len(ids) and (ids[0] < 1 or ids[-1] > n_atoms):
-                raise LammpsxError(f"a selected atom id is not in this frame (frame {index})")
+                raise TrajetError(f"a selected atom id is not in this frame (frame {index})")
             out[:] = self.read_columns(index, names)[ids - 1]
             return out
 
@@ -348,8 +337,8 @@ class DumpReader:
         handle, local = one
         col_indices = np.array([columns.index(name) for name in names], dtype=np.int32)
         error_line = ctypes.c_int64()
-        flags = (LX_SCALED if scaled else 0) | (LX_SHIFT if shift else 0)
-        code = lib.lx_read_positions(handle, local, col_indices, len(col_indices),
+        flags = (TJ_SCALED if scaled else 0) | (TJ_SHIFT if shift else 0)
+        code = lib.tj_read_positions(handle, local, col_indices, len(col_indices),
                                      flags, None if ids is None else ids.ctypes.data,
                                      0 if ids is None else len(ids), out.ctypes.data,
                                      out.shape[0], error_line)
@@ -357,7 +346,7 @@ class DumpReader:
             try:
                 check(code, self._files.where(index, self._files.frames[index][0][0],
                                               error_line.value))
-            except LammpsxError as e:
+            except TrajetError as e:
                 raise self._name_column(index, names, np.dtype(np.float64), e) from None
 
         return out
@@ -554,13 +543,13 @@ class DumpReader:
         if ids is None and n_atoms != self.n_atoms and every_id is not None:
             ids = every_id
         elif ids is None and n_atoms != self.n_atoms:
-            raise LammpsxError(f"atom count changes at frame {index} "
+            raise TrajetError(f"atom count changes at frame {index} "
                                f"({self.n_atoms} -> {n_atoms})")
 
         columns = self.columns(index)
         coords, convention = self._coordinate_columns(columns)
         if not coords:
-            raise LammpsxError(f"no position columns in frame {index}; available: {columns}")
+            raise TrajetError(f"no position columns in frame {index}; available: {columns}")
         images = self._image_columns(columns, convention)
 
         direct = dest.dtype == np.float64 and dest.flags.c_contiguous and order_back is None
@@ -829,7 +818,7 @@ class Universe:
             raise ValueError(f"topology_format must be 'DATA' or 'LAMMPSDUMP', not "
                              f"{topology_format!r}")
         if format not in (None, "LAMMPSDUMP"):
-            raise ValueError(f"lammpsx reads LAMMPS dumps only, not format {format!r}")
+            raise ValueError(f"trajet reads LAMMPS dumps only, not format {format!r}")
 
         topology, coordinates = files[0], list(files[1:])
         if len(coordinates) == 1:

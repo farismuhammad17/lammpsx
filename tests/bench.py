@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Faris Muhammad
+# SPDX-License-Identifier: MIT
+
 from __future__ import annotations
 
 import os
@@ -7,7 +10,7 @@ import time
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-import lammpsx
+import trajet
 
 N_ATOMS = int(sys.argv[1]) if len(sys.argv) > 1 else 50_000
 N_FRAMES = int(sys.argv[2]) if len(sys.argv) > 2 else 10
@@ -46,35 +49,35 @@ def timeit(label: str, fn, repeat: int = 3) -> tuple:
     print(f"{label:<34} {best:8.3f} s   {size_mb / best:8.1f} MB/s")
     return result, best
 
-def lx_timeseries():
-    return lammpsx.Universe(PATH).trajectory.timeseries()
+def tj_timeseries():
+    return trajet.Universe(PATH).trajectory.timeseries()
 
-def lx_timeseries_one_thread():
-    return lammpsx.Universe(PATH).trajectory.timeseries(threads=1)
+def tj_timeseries_one_thread():
+    return trajet.Universe(PATH).trajectory.timeseries(threads=1)
 
-def lx_iterate():
-    u = lammpsx.Universe(PATH)
+def tj_iterate():
+    u = trajet.Universe(PATH)
     for ts in u.trajectory:
         ts.positions
     return len(u.trajectory)
 
-def lx_all():
-    reader = lammpsx.Universe(PATH).trajectory
+def tj_all():
+    reader = trajet.Universe(PATH).trajectory
     columns = reader.columns(0)
     return [reader.read_columns(i, columns) for i in range(len(reader))]
 
-def lx_index():
-    return len(lammpsx.Universe(PATH).trajectory)
+def tj_index():
+    return len(trajet.Universe(PATH).trajectory)
 
-def lx_last_frame():
-    return lammpsx.Universe(PATH).trajectory[-1].positions
+def tj_last_frame():
+    return trajet.Universe(PATH).trajectory[-1].positions
 
-timeit("lammpsx open (index + frame 0)", lx_index)
-timeit("lammpsx timeseries, 1 thread", lx_timeseries_one_thread)
-xyz, t_lx = timeit(f"lammpsx timeseries, {os.cpu_count()} threads", lx_timeseries)
-timeit("lammpsx iterate trajectory", lx_iterate)
-timeit("lammpsx read all 8 columns", lx_all)
-timeit("lammpsx open + last frame only", lx_last_frame)
+timeit("trajet open (index + frame 0)", tj_index)
+timeit("trajet timeseries, 1 thread", tj_timeseries_one_thread)
+xyz, t_lx = timeit(f"trajet timeseries, {os.cpu_count()} threads", tj_timeseries)
+timeit("trajet iterate trajectory", tj_iterate)
+timeit("trajet read all 8 columns", tj_all)
+timeit("trajet open + last frame only", tj_last_frame)
 
 if "--no-ase" not in sys.argv:
     from ase.io import read
@@ -84,5 +87,5 @@ if "--no-ase" not in sys.argv:
 
     frames, t_ase = timeit("ASE read all frames", ase_all, repeat=1)
     ase_positions = np.stack([atoms.get_positions() for atoms in frames])
-    print(f"max |lammpsx - ASE| positions: {np.abs(ase_positions - xyz).max():.2e}")
+    print(f"max |trajet - ASE| positions: {np.abs(ase_positions - xyz).max():.2e}")
     print(f"speedup vs ASE (x,y,z): {t_ase / t_lx:.1f}x")
