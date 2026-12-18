@@ -7,8 +7,7 @@ package:
 
 source:
   url: https://files.pythonhosted.org/packages/source/t/trajet/trajet-${{ version }}.tar.gz
-  # Of trajet-1.2.0.tar.gz on PyPI, once 1.2.0 is released
-  sha256: 0000000000000000000000000000000000000000000000000000000000000000
+  sha256: b883c8bfb66942e5595ab3091c9f51425b2e9bb8c0ea1f2767bc4a265daab583
 
 build:
   number: 0
